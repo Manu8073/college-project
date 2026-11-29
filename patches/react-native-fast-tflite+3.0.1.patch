@@ -1,0 +1,33 @@
+diff --git a/node_modules/react-native-fast-tflite/android/src/main/java/com/margelo/nitro/tflite/HybridAssetLoader.kt b/node_modules/react-native-fast-tflite/android/src/main/java/com/margelo/nitro/tflite/HybridAssetLoader.kt
+index c2360f5..d6429bd 100644
+--- a/node_modules/react-native-fast-tflite/android/src/main/java/com/margelo/nitro/tflite/HybridAssetLoader.kt
++++ b/node_modules/react-native-fast-tflite/android/src/main/java/com/margelo/nitro/tflite/HybridAssetLoader.kt
+@@ -2,6 +2,7 @@ package com.margelo.nitro.tflite
+ 
+ import androidx.annotation.Keep
+ import com.facebook.proguard.annotations.DoNotStrip
++import com.margelo.nitro.NitroModules
+ import com.margelo.nitro.core.ArrayBuffer
+ import com.margelo.nitro.core.Promise
+ import java.net.URL
+@@ -11,7 +12,19 @@ import java.net.URL
+ class HybridAssetLoader : HybridAssetLoaderSpec() {
+   override fun loadAsset(path: String): Promise<ArrayBuffer> {
+     return Promise.async {
+-      val bytes = URL(path).readBytes()
++      val bytes = if (!path.contains("://")) {
++        // In Android release builds, Image.resolveAssetSource(require(...)) returns
++        // a bare res/raw resource name (e.g. "assets_models_detector").
++        val ctx = NitroModules.applicationContext
++          ?: throw IllegalStateException("NitroModules.applicationContext is null for asset: $path")
++        val resId = ctx.resources.getIdentifier(path, "raw", ctx.packageName)
++        if (resId == 0) {
++          throw IllegalArgumentException("Raw resource not found: $path")
++        }
++        ctx.resources.openRawResource(resId).use { it.readBytes() }
++      } else {
++        URL(path).readBytes()
++      }
+       return@async ArrayBuffer.copy(bytes)
+     }
+   }

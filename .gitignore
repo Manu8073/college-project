@@ -3,6 +3,8 @@ node_modules/
 dist/
 npm-debug.*
 *.jks
+*.keystore
+keystore.properties
 *.p8
 *.p12
 *.key
@@ -24,3 +26,7 @@ backend/.env
 # macOS
 .DS_Store
 *.pem
+
+# Wake word local secrets & custom keyword models
+src/config/wakeSecrets.local.ts
+assets/wake/*.ppn

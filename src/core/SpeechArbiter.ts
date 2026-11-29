@@ -9,6 +9,12 @@ const PRIORITY_ORDER: Record<SpeechPriority, number> = {
 const MAX_QUEUE_SIZE = 2;
 const MAX_AGE_MS = 8000; // Drop messages older than 8s
 
+export interface PausedSpeechState {
+  currentMessage: SpeechMessage | null;
+  queue: SpeechMessage[];
+  pausedAt: number;
+}
+
 export class SpeechArbiter {
   private queue: SpeechMessage[] = [];
   private currentMessage: SpeechMessage | null = null;
@@ -46,9 +52,11 @@ export class SpeechArbiter {
     if (this.currentMessage) {
       const currentPri = PRIORITY_ORDER[this.currentMessage.priority];
       const incomingPri = PRIORITY_ORDER[message.priority];
+      const isCriticalGuidance = message.id === '__guidance__' && message.priority === 'CRITICAL';
+      const isNonCriticalGuidance = message.id === '__guidance__' && message.priority !== 'CRITICAL';
 
-      if (incomingPri > currentPri) {
-        // Interrupt current lower priority speech
+      if (isCriticalGuidance || (!isNonCriticalGuidance && incomingPri > currentPri)) {
+        // Interrupt current speech (for guidance: stop+speak ONLY for CRITICAL)
         this.onInterruptCallback?.();
         this.currentMessage = null;
         this.dispatch(message);
@@ -62,6 +70,13 @@ export class SpeechArbiter {
 
     // Clean queue of expired messages
     this.purgeExpired(now);
+
+    // J5: A new guidance sentence REPLACES any queued guidance sentence (queue length max 1)
+    if (message.id === '__guidance__') {
+      this.queue = this.queue.filter((m) => m.id !== '__guidance__');
+      this.queue.push(message);
+      return true;
+    }
 
     // If queue is full (max 2), keep only highest priority (and subPriority) messages
     if (this.queue.length >= MAX_QUEUE_SIZE) {
@@ -125,6 +140,53 @@ export class SpeechArbiter {
   public flush(): void {
     this.queue = [];
     this.currentMessage = null;
+  }
+
+  /**
+   * Pause active speech and queue without losing them.
+   */
+  public pause(now: number = Date.now()): PausedSpeechState | null {
+    if (!this.currentMessage && this.queue.length === 0) {
+      return null;
+    }
+    const snapshot: PausedSpeechState = {
+      currentMessage: this.currentMessage ? { ...this.currentMessage } : null,
+      queue: this.queue.map((m) => ({ ...m })),
+      pausedAt: now,
+    };
+    if (this.currentMessage) {
+      this.onInterruptCallback?.();
+    }
+    this.currentMessage = null;
+    this.queue = [];
+    return snapshot;
+  }
+
+  /**
+   * Resume previously paused speech with refreshed timestamps.
+   */
+  public resume(snapshot: PausedSpeechState, now: number = Date.now()): void {
+    const refresh = (m: SpeechMessage): SpeechMessage => ({
+      ...m,
+      timestamp: now,
+      expiresAt: now + MAX_AGE_MS,
+    });
+    for (const q of snapshot.queue) {
+      this.queue.push(refresh(q));
+    }
+    if (snapshot.currentMessage) {
+      this.enqueue(refresh(snapshot.currentMessage), now);
+    } else if (this.queue.length > 0 && !this.currentMessage) {
+      const next = this.queue.shift()!;
+      this.dispatch(next);
+    }
+  }
+
+  /**
+   * Drop queued (not yet speaking) messages matching a predicate (e.g. stale cues).
+   */
+  public dropQueuedWhere(predicate: (msg: SpeechMessage) => boolean): void {
+    this.queue = this.queue.filter((m) => !predicate(m));
   }
 
   public getCurrentMessage(): SpeechMessage | null {

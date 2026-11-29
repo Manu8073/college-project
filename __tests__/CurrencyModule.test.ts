@@ -315,6 +315,10 @@ describe('CurrencyModule + VoiceController integration (repeat & stop)', () => {
     });
     await flushMicrotasks();
 
+    expect(Tts.speak).toHaveBeenCalledWith('Hold the note flat in front of the camera');
+    emitTtsEvent('tts-finish');
+    await flushMicrotasks();
+    expect(controller.getState()).toBe('SPEAKING');
     expect(Tts.speak).toHaveBeenCalledWith('This is a 500 rupee note');
     emitTtsEvent('tts-finish');
     expect(controller.getState()).toBe('IDLE');

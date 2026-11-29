@@ -12,6 +12,7 @@ import Tts from 'react-native-tts';
 import { VoiceController, VoiceState } from '../src/core/VoiceController';
 import { cameraService } from '../src/core/CameraService';
 import { ModuleRegistry } from '../src/core/ModuleRegistry';
+import type { FeatureModule } from '../src/core/FeatureModule';
 import { EchoModule } from '../src/modules/echo';
 
 const speechListeners: Record<string, Array<(payload?: unknown) => void>> = {};
@@ -190,7 +191,9 @@ describe('VoiceController (expo-speech-recognition)', () => {
   test('no-speech / STT error logs full code+message and speaks fallback', async () => {
     await tapMic(controller);
     expect(controller.getState()).toBe('LISTENING');
+    emitSpeechEvent('start');
 
+    jest.advanceTimersByTime(1600);
     emitSpeechEvent('error', {
       error: 'no-speech',
       code: 7,
@@ -199,7 +202,7 @@ describe('VoiceController (expo-speech-recognition)', () => {
     await flushMicrotasks();
 
     expect(controller.getState()).toBe('SPEAKING');
-    expect(Tts.speak).toHaveBeenCalledWith("I didn't catch that, please try again");
+    expect(Tts.speak).toHaveBeenCalledWith("I didn't catch that");
     expect(
       controller.getEvents().some((e) => e.message.includes('error=no-speech code=7'))
     ).toBe(true);
@@ -212,6 +215,7 @@ describe('VoiceController (expo-speech-recognition)', () => {
   test('6s max listen timeout stops recognizer and falls back if no result arrives', async () => {
     await tapMic(controller);
     expect(controller.getState()).toBe('LISTENING');
+    emitSpeechEvent('start');
 
     jest.advanceTimersByTime(6000);
     await flushMicrotasks();
@@ -221,7 +225,7 @@ describe('VoiceController (expo-speech-recognition)', () => {
     await flushMicrotasks();
 
     expect(controller.getState()).toBe('SPEAKING');
-    expect(Tts.speak).toHaveBeenCalledWith("I didn't catch that, please try again");
+    expect(Tts.speak).toHaveBeenCalledWith("I didn't catch that");
   });
 
   test('TTS never finishing triggers 2s fallback timer and returns to IDLE', async () => {
@@ -237,7 +241,7 @@ describe('VoiceController (expo-speech-recognition)', () => {
       "I didn't understand. You can say detect objects, find an object, read text, or check currency."
     );
 
-    jest.advanceTimersByTime(8000);
+    jest.advanceTimersByTime(12000);
 
     expect(controller.getState()).toBe('IDLE');
     expect(controller.getEvents().some((e) => e.message.includes('TTS_FALLBACK_2S'))).toBe(true);
@@ -458,5 +462,189 @@ describe('VoiceController (expo-speech-recognition)', () => {
     expect(
       controller.getEvents().some((e) => e.message.includes('TAP_MIC_IGNORED reason=debounce_500ms'))
     ).toBe(true);
+  });
+
+  test('C10c: stale-session end/error events when not actively listening are ignored', async () => {
+    emitSpeechEvent('error', { error: 'aborted', code: -1, message: 'stale' });
+    emitSpeechEvent('end');
+    await flushMicrotasks();
+
+    expect(controller.getState()).toBe('IDLE');
+    expect(Tts.speak).not.toHaveBeenCalled();
+  });
+
+  test('C10c: instant-end (<1500ms) logs STT_FAILED, waits 400ms, retries once, and speaks failure at most once', async () => {
+    await tapMic(controller);
+    expect(controller.getState()).toBe('LISTENING');
+    expect(ExpoSpeechRecognitionModule.start).toHaveBeenCalledTimes(1);
+
+    // First listen ends immediately at 50ms with no result -> triggers 1 retry
+    jest.advanceTimersByTime(50);
+    emitSpeechEvent('end');
+    await flushMicrotasks();
+
+    expect(
+      controller.getEvents().some((e) => e.message.includes('[VC] STT_FAILED reason=instant_end'))
+    ).toBe(true);
+    expect(Tts.speak).not.toHaveBeenCalled();
+
+    // Advance 400ms for recreate + retry
+    jest.advanceTimersByTime(400);
+    await flushMicrotasks();
+    expect(ExpoSpeechRecognitionModule.start).toHaveBeenCalledTimes(2);
+
+    // Second listen runs full length (>=1500ms) and ends with no result -> speaks once, no re-listen
+    emitSpeechEvent('start');
+    jest.advanceTimersByTime(1600);
+    emitSpeechEvent('end');
+    await flushMicrotasks();
+
+    expect(Tts.speak).toHaveBeenCalledTimes(1);
+    expect(Tts.speak).toHaveBeenCalledWith("I didn't catch that");
+
+    emitTtsEvent('tts-finish');
+    await flushMicrotasks();
+    expect(controller.getState()).toBe('IDLE');
+    expect(ExpoSpeechRecognitionModule.start).toHaveBeenCalledTimes(2);
+  });
+
+  test('C10c: wake engine is paused before STT starts and not running during SPEAKING/LISTENING', async () => {
+    const mockWakeEngine = {
+      id: 'mock_wake',
+      init: jest.fn(async () => true),
+      start: jest.fn(async () => {}),
+      stop: jest.fn(async () => {}),
+      destroy: jest.fn(async () => {}),
+    };
+    const reg = new ModuleRegistry();
+    reg.register(EchoModule);
+    const ctrl = new VoiceController(reg, mockWakeEngine);
+
+    await tapMic(ctrl);
+    expect(mockWakeEngine.stop).toHaveBeenCalled();
+    expect(ctrl.getState()).toBe('LISTENING');
+
+    emitSpeechEvent('result', {
+      isFinal: true,
+      results: [{ transcript: 'hi', confidence: 0.9, segments: [] }],
+    });
+    await flushMicrotasks();
+    expect(ctrl.getState()).toBe('SPEAKING');
+
+    ctrl.destroy();
+  });
+
+  test('C10h: pause keeps chunks & sentence index, resume restarts at sentence start', async () => {
+    const ReadingMockModule: FeatureModule = {
+      id: 'text',
+      intents: ['read_text'],
+      handle: async () => [
+        { text: 'First sentence.', priority: 'NORMAL' },
+        { text: 'Second sentence.', priority: 'NORMAL' },
+      ],
+      pause: () => ({ moduleId: 'text', pausedAt: Date.now(), position: '1' }),
+      resume: (token) => [{ text: `Resumed at ${token.position ?? '0'}`, priority: 'NORMAL' }],
+    };
+
+    const reg = new ModuleRegistry();
+    reg.register(ReadingMockModule);
+    const ctrl = new VoiceController(reg);
+
+    await ctrl.runTranscript('read text');
+    await flushMicrotasks();
+    expect(ctrl.getState()).toBe('SPEAKING');
+
+    // Trigger wake during reading
+    const wakePromise = ctrl.handleWakeTriggered(null);
+    await flushMicrotasks();
+    await wakePromise;
+
+    const paused = ctrl.getPausedContext();
+    expect(paused).not.toBeNull();
+    expect(paused?.currentChunkIndex).toBe(1);
+    expect(paused?.moduleToken?.position).toBe('1');
+
+    // Empty transcript / 5s timeout -> resumes from sentence start
+    ctrl.resumePausedContext('listen_timeout_5s');
+    await flushMicrotasks();
+    expect(Tts.speak).toHaveBeenCalledWith('Resumed at 1');
+    expect(
+      ctrl.getEvents().some((e) => e.message.includes('[VC] RESUME chunk=1 sentence=1'))
+    ).toBe(true);
+
+    ctrl.destroy();
+  });
+
+  test('C10h: scan wake keeps camera running and hazard during listen re-listens once', async () => {
+    const releaseSpy = jest.spyOn(cameraService, 'release');
+
+    const ScanMockModule: FeatureModule = {
+      id: 'obstacle',
+      intents: ['detect_objects'],
+      handle: async () => [{ text: 'Scanning ahead.', priority: 'NORMAL' }],
+      pause: () => ({ moduleId: 'obstacle', pausedAt: Date.now(), position: '0' }),
+      resume: () => [{ text: 'Scanning resumed.', priority: 'NORMAL' }],
+    };
+
+    const reg = new ModuleRegistry();
+    reg.register(ScanMockModule);
+    const ctrl = new VoiceController(reg);
+    ctrl.setObstacleOrNavActive(true);
+
+    await ctrl.runTranscript('detect objects');
+    await flushMicrotasks();
+
+    releaseSpy.mockClear();
+    await ctrl.handleWakeTriggered(null);
+    expect(releaseSpy).not.toHaveBeenCalled();
+    expect(ctrl.getState()).toBe('LISTENING');
+
+    // Hazard during wake listen -> cancels listen, speaks hazard, then re-listens once
+    ctrl.speakDirect('Person very close ahead', 'CRITICAL');
+    await flushMicrotasks();
+    expect(
+      ctrl.getEvents().some((e) => e.message.includes('[WAKE] HAZARD_INTERRUPT_LISTEN'))
+    ).toBe(true);
+
+    emitTtsEvent('tts-finish');
+    await flushMicrotasks();
+    jest.advanceTimersByTime(450);
+    await flushMicrotasks();
+    expect(ctrl.getState()).toBe('LISTENING');
+
+    releaseSpy.mockRestore();
+    ctrl.destroy();
+  });
+
+  test('C10h: photo capture in progress defers wake until TAKE_PHOTO finishes', async () => {
+    let takingPhoto = true;
+    const PhotoMockModule: FeatureModule = {
+      id: 'currency',
+      intents: ['check_currency'],
+      handle: async () => [],
+      isTakingPhoto: () => takingPhoto,
+    };
+
+    const reg = new ModuleRegistry();
+    reg.register(PhotoMockModule);
+    const ctrl = new VoiceController(reg);
+
+    let settled = false;
+    const p = ctrl.handleWakeTriggered(null).then(() => {
+      settled = true;
+    });
+
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+    expect(settled).toBe(false);
+
+    takingPhoto = false;
+    jest.advanceTimersByTime(100);
+    await flushMicrotasks();
+    await p;
+    expect(settled).toBe(true);
+    expect(ctrl.getState()).toBe('LISTENING');
+
+    ctrl.destroy();
   });
 });

@@ -1,5 +1,10 @@
 import { FeatureContext, FeatureModule, SpeechMessage } from '../core/FeatureModule';
-import { CameraPermissionError, CameraService, cameraService } from '../core/CameraService';
+import {
+  CameraCaptureError,
+  CameraPermissionError,
+  CameraService,
+  cameraService,
+} from '../core/CameraService';
 import {
   CURRENCY_LABEL_MAP,
   CurrencyClassifier,
@@ -39,10 +44,14 @@ export function createCurrencyModule(options: CurrencyModuleOptions = {}): Featu
   const classifier = options.classifier ?? new TfliteCurrencyClassifier();
   const preprocess =
     options.preprocess ?? ((uri: string) => preprocessFrameToFloat32(uri, CURRENCY_PIXEL_SCALE));
+  let takingPhoto = false;
 
   return {
     id: 'currency',
     intents: ['check_currency', 'currency', 'money', 'how much', 'note', 'cash'],
+    isTakingPhoto(): boolean {
+      return takingPhoto;
+    },
     async handle(ctx: FeatureContext): Promise<SpeechMessage[]> {
       try {
         ctx.speakCue?.('Hold the note flat in front of the camera');
@@ -51,7 +60,13 @@ export function createCurrencyModule(options: CurrencyModuleOptions = {}): Featu
           await withTimeout(classifier.load(), CLASSIFY_TIMEOUT_MS, 'currency model load');
         }
 
-        const frame = ctx.frame ?? (await cam.capturePhoto());
+        takingPhoto = !ctx.frame;
+        let frame;
+        try {
+          frame = ctx.frame ?? (await cam.capturePhoto());
+        } finally {
+          takingPhoto = false;
+        }
         const rgbTensor = await withTimeout(
           preprocess(frame.uri),
           CLASSIFY_TIMEOUT_MS,
@@ -139,6 +154,16 @@ export function createCurrencyModule(options: CurrencyModuleOptions = {}): Featu
           return [
             {
               text: 'Currency model is not installed or failed to load.',
+              priority: 'HIGH',
+              lang: 'en-IN',
+            },
+          ];
+        }
+
+        if (err instanceof CameraCaptureError) {
+          return [
+            {
+              text: 'The camera could not take a photo',
               priority: 'HIGH',
               lang: 'en-IN',
             },

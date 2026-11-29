@@ -1,12 +1,14 @@
+import { palette } from './colors';
+
 export const theme = {
   colors: {
-    background: '#000000',
-    surface: '#121212',
-    primary: '#FFD600', // High-contrast yellow
-    textPrimary: '#FFFFFF',
-    textSecondary: '#A0A0A0',
-    critical: '#FF3B30',
-    success: '#34C759',
+    background: palette.background,
+    surface: palette.card,
+    primary: palette.gold,
+    textPrimary: palette.text,
+    textSecondary: palette.secondaryText,
+    critical: palette.danger,
+    success: palette.success,
   },
   spacing: {
     xs: 4,
@@ -19,21 +21,21 @@ export const theme = {
     title: {
       fontSize: 28,
       fontWeight: '700' as const,
-      color: '#FFFFFF',
+      color: palette.text,
     },
     subtitle: {
       fontSize: 20,
       fontWeight: '600' as const,
-      color: '#A0A0A0',
+      color: palette.secondaryText,
     },
     body: {
       fontSize: 18,
-      color: '#FFFFFF',
+      color: palette.text,
     },
     status: {
       fontSize: 16,
       fontWeight: '500' as const,
-      color: '#FFD600',
+      color: palette.gold,
     },
   },
 };

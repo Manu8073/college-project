@@ -46,12 +46,22 @@
       ],
       "./plugins/withSpeechQueries",
       "./plugins/withCameraXResolution",
+      "./plugins/withNavigationNative",
+      "./plugins/withReleaseReadiness",
       "react-native-fast-tflite",
       [
         "react-native-vision-camera",
         {
           "cameraPermissionText": "NETRA needs camera access to read text, check currency, and detect obstacles.",
           "enableFrameProcessors": true
+        }
+      ],
+      [
+        "react-native-vosk",
+        {
+          "models": [
+            "assets/wake/model-en-in"
+          ]
         }
       ]
     ]
