@@ -29,12 +29,18 @@ export const OBSTACLE_MIN_FRAME_INTERVAL_MS = Math.floor(1000 / OBSTACLE_MAX_FPS
 /** Minimum interval between spoken obstacle alerts (ms). */
 export const OBSTACLE_ALERT_COOLDOWN_MS = 2000;
 
-/** Auto-stop obstacle scan after 60 seconds. */
-export const OBSTACLE_AUTO_STOP_MS = 60000;
+/** Auto-stop obstacle scan after 5 minutes (300s) in standalone Detect mode. */
+export const OBSTACLE_AUTO_STOP_MS = 300000;
+
+/** Lead time before auto-stop to speak warning ("Scan will stop in 30 seconds..."). */
+export const OBSTACLE_AUTO_STOP_WARN_LEAD_MS = 30000;
 
 /** Horizontal center-x thresholds (fraction of frame width). */
 export const DIRECTION_LEFT_MAX_RATIO = 1 / 3;
 export const DIRECTION_RIGHT_MIN_RATIO = 2 / 3;
+
+/** Any box wider than 55% of frame width is always 'ahead'. */
+export const WIDE_BOX_AHEAD_RATIO = 0.55;
 
 /**
  * Uncalibrated distance estimate thresholds (boxHeight / frameHeight).
@@ -78,6 +84,39 @@ export const FIND_CONFIDENT_THRESHOLD = 0.6;
 
 /** Alert speech rate (~12% faster than normal 0.50 on Android TTS). */
 export const ALERT_TTS_RATE = 0.56;
+
+/** Minimum lane blockage score [0..1] for a lane to count as blocked. */
+export const LANE_BLOCKED_THRESHOLD = 0.35;
+
+/** Minimum margin by which a clearer lane must beat the blocked/worst lane. */
+export const LANE_ADVICE_MARGIN = 0.25;
+
+/** Consecutive frames required before flipping advice side (left <-> right). */
+export const ADVICE_FLIP_FRAMES = 3;
+
+/** Cooldown preventing opposite left/right advice within 6s. */
+export const OPPOSITE_ADVICE_COOLDOWN_MS = 6000;
+
+/** Minimum interval between normal guidance sentences (ms). */
+export const WALK_THROTTLE_MS = 2500;
+
+/** Minimum interval between critical escalation guidance sentences (ms). */
+export const CRITICAL_THROTTLE_MS = 1500;
+
+/** Minimum interval between repeated "Path looks clear ahead." messages (ms). */
+export const CLEAR_REPEAT_MS = 10000;
+
+/** Drop identical guidance sentences within this window (ms). */
+export const DUPLICATE_SUPPRESS_MS = 6000;
+
+/** Drop guidance sentences older than 1.5s. */
+export const GUIDANCE_STALE_DROP_MS = 1500;
+
+/** All lane scores must be below 0.15 for "Path looks clear ahead." */
+export const CLEAR_LANE_SCORE_MAX = 0.15;
+
+/** Any box (including everyday items) covering >35% of frame area blocks clear-ahead. */
+export const LARGE_ANY_BOX_AREA_RATIO = 0.35;
 
 /** Debug PNG frame saving flag (off by default). */
 export const OBSTACLE_DEBUG_SAVE_FRAMES = false;

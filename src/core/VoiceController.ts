@@ -4,12 +4,20 @@ import {
   ExpoSpeechRecognitionResultEvent,
 } from 'expo-speech-recognition';
 import Tts from 'react-native-tts';
-import { SpeechArbiter } from './SpeechArbiter';
+import { SpeechArbiter, PausedSpeechState } from './SpeechArbiter';
 import { ModuleRegistry } from './ModuleRegistry';
 import { Watchdog } from './watchdog';
-import { SpeechMessage } from './FeatureModule';
+import { ModulePauseToken, setReadCursor, SpeechMessage } from './FeatureModule';
 import { cameraService } from './CameraService';
 import { playBeepAndHaptic } from '../ui/feedback';
+import {
+  VoskWakeEngine,
+  WakeState,
+  WakeWordEngine,
+  WakeWordService,
+} from './WakeWordService';
+import { parseSettingsVoiceCommand, getAppSettings } from './AppSettings';
+import { matchIntent } from './intentMatcher';
 
 export type VoiceState = 'IDLE' | 'LISTENING' | 'PROCESSING' | 'SPEAKING';
 
@@ -25,6 +33,16 @@ export interface VoiceControllerListener {
   onSpeech?: (text: string) => void;
   onDiagnosticError?: (detail: string) => void;
   onEventsChange?: (events: VCEvent[]) => void;
+  onWakeStateChange?: (state: WakeState) => void;
+}
+
+interface PausedTaskContext {
+  pausedSpeech: PausedSpeechState | null;
+  pendingChunks: SpeechMessage[];
+  currentChunkIndex: number;
+  totalChunks: number;
+  moduleToken: ModulePauseToken | null;
+  moduleId: string | null;
 }
 
 const MAX_LISTEN_MS = 6000;
@@ -67,6 +85,13 @@ export class VoiceController {
   private listeners: Set<VoiceControllerListener> = new Set();
 
   private listenTimer: NodeJS.Timeout | null = null;
+  private sttReadyTimer: NodeJS.Timeout | null = null;
+  private sttRecoverTimer: NodeJS.Timeout | null = null;
+  private sttPostRecoverTimer: NodeJS.Timeout | null = null;
+  private sttRecoverAttempted = false;
+  private recoveringStt = false;
+  private ttsActiveUtterance = false;
+  private activeUtteranceTimeoutMs = 10000;
   private postStopTimer: NodeJS.Timeout | null = null;
   private ttsFallbackTimer: NodeJS.Timeout | null = null;
   private ttsInitialized = false;
@@ -81,13 +106,40 @@ export class VoiceController {
   private readingSessionId = 0;
   private recognitionAvailable = true;
   private lastPartialTranscript = '';
+  private activeListenResolve: ((candidates: string[]) => void) | null = null;
+  private ttsIdleWaiters: Array<() => void> = [];
   private events: VCEvent[] = [];
   private eventSeq = 0;
 
   private speechSubscriptions: Array<{ remove?: () => void }> = [];
   private ttsSubscriptions: Array<{ remove?: () => void }> = [];
 
-  constructor(registry: ModuleRegistry) {
+  private wakeService: WakeWordService;
+  private wakeListenActive = false;
+  private wakeHazardRelistenPending = false;
+  private wakeCommandActive = false;
+  private pendingResumeAfterSpeech = false;
+  private pausedContext: PausedTaskContext | null = null;
+  private activeModuleId: string | null = null;
+  private yesNoConfirming = false;
+  private sosNumberEntry = false;
+  private sosCountingDown = false;
+  private obstacleOrNavActive = false;
+  private wakeSettingHandler: ((transcript: string) => boolean) | null = null;
+
+  private sttSessionId = 0;
+  private activeSttSessionId = 0;
+  private sttSessionStartedAt = 0;
+  private sttRetryUsed = false;
+  private failureSpokenThisTap = false;
+  private recognizerPotentiallyActive = false;
+  private releaseWaiterResolve: (() => void) | null = null;
+  private currentListenOptions:
+    | { fromWake?: boolean; maxMs?: number; wakeT0?: number }
+    | undefined;
+  private instantRetryTimer: NodeJS.Timeout | null = null;
+
+  constructor(registry: ModuleRegistry, wakeEngine?: WakeWordEngine) {
     this.registry = registry;
 
     this.watchdog = new Watchdog(() => {
@@ -99,14 +151,104 @@ export class VoiceController {
       onInterrupt: () => this.performStopSpeaking(),
     });
 
+    this.wakeService = new WakeWordService({
+      engine: wakeEngine ?? new VoskWakeEngine(),
+      onWakeDetected: (inlineCmd) => this.handleWakeTriggered(inlineCmd),
+      onInitFailSpeakOnce: (msg) => this.speakDirect(msg, 'HIGH'),
+      onStateChange: (ws) => {
+        for (const l of this.listeners) {
+          l.onWakeStateChange?.(ws);
+        }
+      },
+      onWatchdogReset: () => {
+        this.wakeListenActive = false;
+        this.wakeCommandActive = false;
+      },
+      onPausedTimeout: () => {
+        this.resumePausedContext('paused_max_15s');
+      },
+      isConfirmingYesNo: () => this.yesNoConfirming,
+      isSosNumberEntry: () => this.sosNumberEntry,
+      isCommandListening: () => this.state === 'LISTENING',
+      isVoiceBusy: () =>
+        this.state !== 'IDLE' ||
+        this.ttsActiveUtterance ||
+        this.yesNoConfirming ||
+        this.sosNumberEntry,
+      isSpeaking: () => this.state === 'SPEAKING' || this.ttsActiveUtterance,
+      isTaskActive: () =>
+        this.state !== 'IDLE' || this.obstacleOrNavActive || this.sosCountingDown,
+      isTakingPhoto: () =>
+        this.registry.getAll().some((m) => m.isTakingPhoto?.() ?? false),
+      log: (msg) => this.logEvent(msg),
+    });
+
     this.checkStartupAvailability();
     this.bindSpeechListeners();
     this.bindTtsListeners();
     this.logEvent('INIT');
+    void this.warmupTts();
+  }
+
+  private async warmupTts(): Promise<void> {
+    try {
+      if (this.ttsInitialized) return;
+      await withTimeout(Tts.getInitStatus(), AWAIT_TIMEOUT_MS, 'Tts.getInitStatus');
+      await withTimeout(Tts.setDefaultLanguage('en-IN'), AWAIT_TIMEOUT_MS, 'Tts.setDefaultLanguage');
+      this.currentTtsLang = 'en-IN';
+      this.ttsInitialized = true;
+      this.logEvent('TTS_WARMUP_OK');
+    } catch {
+      // Non-fatal: speakWithTts will retry initialization
+    }
+  }
+
+  private resetWatchdog(reason: string, timeoutMs?: number): void {
+    if (this.state === 'IDLE') return;
+    const effectiveTimeout = timeoutMs ?? this.activeUtteranceTimeoutMs;
+    this.activeUtteranceTimeoutMs = effectiveTimeout;
+    this.watchdog.kick(effectiveTimeout);
+    this.logEvent(`WATCHDOG_RESET reason=${reason} ms=${effectiveTimeout}`);
   }
 
   public getState(): VoiceState {
     return this.state;
+  }
+
+  public getWakeService(): WakeWordService {
+    return this.wakeService;
+  }
+
+  public getWakeState(): WakeState {
+    return this.wakeService.getState();
+  }
+
+  public async initWakeWord(): Promise<boolean> {
+    return this.wakeService.initialize();
+  }
+
+  public setYesNoConfirming(active: boolean): void {
+    this.yesNoConfirming = active;
+  }
+
+  public setSosNumberEntry(active: boolean): void {
+    this.sosNumberEntry = active;
+  }
+
+  public setSosCountingDown(active: boolean): void {
+    this.sosCountingDown = active;
+  }
+
+  public setObstacleOrNavActive(active: boolean): void {
+    this.obstacleOrNavActive = active;
+  }
+
+  public setWakeSettingHandler(handler: ((transcript: string) => boolean) | null): void {
+    this.wakeSettingHandler = handler;
+  }
+
+  public getPausedContext(): PausedTaskContext | null {
+    return this.pausedContext;
   }
 
   public getEvents(): VCEvent[] {
@@ -164,6 +306,8 @@ export class VoiceController {
     switch (this.state) {
       case 'IDLE':
         this.isStartingListening = true;
+        this.sttRetryUsed = false;
+        this.failureSpokenThisTap = false;
         try {
           await this.beepAndWait();
           await this.startListening();
@@ -178,12 +322,31 @@ export class VoiceController {
       case 'SPEAKING':
         this.speechCancelled = true;
         this.readingSessionId++;
-        if (this.pendingChunks.length > 0) {
-          this.logEvent(`CHUNK_SKIP remaining=${this.pendingChunks.length} reason=tap_during_speaking`);
+        if (this.activeModuleId === 'text' && this.pendingChunks.length > 0) {
+          const pausedSpeech = this.arbiter.pause();
+          const pausedChunks = [...this.pendingChunks];
+          const pausedChunkIdx = this.currentChunkIndex;
+          const pausedTotalChunks = this.totalChunks;
+          const activeMod = this.registry.get('text');
+          const moduleToken = activeMod?.pause?.() ?? null;
+          this.pendingChunks = [];
+          this.pausedContext = {
+            pausedSpeech,
+            pendingChunks: pausedChunks,
+            currentChunkIndex: pausedChunkIdx,
+            totalChunks: pausedTotalChunks,
+            moduleToken,
+            moduleId: 'text',
+          };
+          this.logEvent(`[VC] INTERRUPT task=text chunk=${pausedChunkIdx} reason=tap_during_speaking`);
+        } else {
+          if (this.pendingChunks.length > 0) {
+            this.logEvent(`CHUNK_SKIP remaining=${this.pendingChunks.length} reason=tap_during_speaking`);
+          }
+          this.pendingChunks = [];
+          this.arbiter.flush();
         }
-        this.pendingChunks = [];
         this.performStopSpeaking();
-        this.arbiter.flush();
         this.logEvent('CALL cameraService.release()');
         cameraService.release();
         this.setState('IDLE');
@@ -205,18 +368,76 @@ export class VoiceController {
     await new Promise<void>((resolve) => setTimeout(resolve, POST_BEEP_DELAY_MS));
   }
 
+  private async releasePreviousRecognizer(): Promise<void> {
+    const t0 = Date.now();
+    this.activeSttSessionId = 0;
+    if (!this.recognizerPotentiallyActive) {
+      this.logEvent('[VC] MIC_RELEASED ms=0');
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.releaseWaiterResolve = null;
+        this.recognizerPotentiallyActive = false;
+        resolve();
+      };
+      const timer = setTimeout(done, 400);
+      this.releaseWaiterResolve = done;
+      try {
+        ExpoSpeechRecognitionModule.abort();
+      } catch {
+        done();
+      }
+    });
+    this.logEvent(`[VC] MIC_RELEASED ms=${Date.now() - t0}`);
+  }
+
+  private scheduleInstantRetry(): void {
+    this.sttRetryUsed = true;
+    if (this.instantRetryTimer) clearTimeout(this.instantRetryTimer);
+    this.instantRetryTimer = setTimeout(() => {
+      this.instantRetryTimer = null;
+      if (this.state !== 'LISTENING') return;
+      try {
+        ExpoSpeechRecognitionModule.abort();
+      } catch {
+        // ignore
+      }
+      void this.startListening(this.currentListenOptions);
+    }, 400);
+  }
+
+  private speakListenFailedOnce(): void {
+    if (this.failureSpokenThisTap) return;
+    this.failureSpokenThisTap = true;
+    this.speakDirect("I didn't catch that", 'NORMAL');
+  }
+
   /**
    * Check recognizer availability, request permissions via expo-speech-recognition,
    * and start recognition (lang en-IN, interimResults true, continuous false, max 6s).
    */
-  public async startListening(): Promise<void> {
+  public async startListening(options?: {
+    fromWake?: boolean;
+    maxMs?: number;
+    wakeT0?: number;
+  }): Promise<void> {
+    await this.wakeService.stopForCommandStt();
+    await this.releasePreviousRecognizer();
     if (this.state === 'SPEAKING') {
       this.performStopSpeaking();
     }
     this.speechCancelled = false;
+    this.wakeListenActive = Boolean(options?.fromWake);
+    this.currentListenOptions = options;
 
     const available = this.checkRecognitionAvailable();
     if (!available) {
+      this.wakeListenActive = false;
       this.logEvent('RECOGNIZER_UNAVAILABLE');
       this.notifyDiagnosticError('Speech recognition is not available on this phone');
       this.speakDirect('Speech recognition is not available on this phone', 'HIGH');
@@ -225,6 +446,7 @@ export class VoiceController {
 
     const hasPermission = await this.ensureSpeechPermission();
     if (!hasPermission) {
+      this.wakeListenActive = false;
       this.logEvent('PERMISSION_DENIED');
       this.notifyDiagnosticError('PERMISSION_DENIED: Microphone/Speech permission not granted');
       this.speakDirect('Microphone permission is needed', 'HIGH');
@@ -233,26 +455,91 @@ export class VoiceController {
 
     this.clearListenTimers();
     this.lastPartialTranscript = '';
+    this.sttRecoverAttempted = false;
+    this.sttSessionId++;
+    const sessionId = this.sttSessionId;
+    this.activeSttSessionId = sessionId;
+    this.sttSessionStartedAt = Date.now();
     this.setState('LISTENING');
-    this.logEvent('LISTENING_START (en-IN, max 6s)');
+    const maxMs = options?.maxMs ?? MAX_LISTEN_MS;
+    if (this.wakeListenActive) {
+      const elapsed = Date.now() - (options?.wakeT0 ?? Date.now());
+      console.log(`[WAKE] LISTEN_START ms=${elapsed}`);
+      this.logEvent(`[WAKE] LISTEN_START ms=${elapsed}`);
+    } else {
+      this.logEvent(`LISTENING_START (en-IN, max 6s, session=${sessionId})`);
+    }
 
     this.listenTimer = setTimeout(() => {
-      void this.handleMaxListenReached();
-    }, MAX_LISTEN_MS);
+      if (this.activeSttSessionId === sessionId) {
+        void this.handleMaxListenReached();
+      }
+    }, maxMs);
+
+    this.sttReadyTimer = setTimeout(() => {
+      if (
+        this.activeSttSessionId === sessionId &&
+        this.state === 'LISTENING' &&
+        !this.sttRecoverAttempted
+      ) {
+        this.sttRecoverAttempted = true;
+        this.recoveringStt = true;
+        this.logEvent('STT_RECOVER step=destroy');
+        try {
+          ExpoSpeechRecognitionModule.abort();
+        } catch {
+          // ignore
+        }
+        this.sttRecoverTimer = setTimeout(() => {
+          this.recoveringStt = false;
+          if (this.state !== 'LISTENING' || this.activeSttSessionId !== sessionId) return;
+          this.logEvent('STT_RECOVER step=recreate_start');
+          try {
+            this.recognizerPotentiallyActive = true;
+            ExpoSpeechRecognitionModule.start({
+              lang: 'en-IN',
+              interimResults: true,
+              continuous: false,
+            });
+            this.logEvent('STT_START_CALLED (recover)');
+            this.sttPostRecoverTimer = setTimeout(() => {
+              if (this.state === 'LISTENING' && this.activeSttSessionId === sessionId) {
+                this.logEvent('STT_RECOVER step=failed');
+                this.activeSttSessionId = 0;
+                this.recognizerPotentiallyActive = false;
+                this.clearListenTimers();
+                try {
+                  ExpoSpeechRecognitionModule.abort();
+                } catch {
+                  // ignore
+                }
+                this.speakDirect('Speech needs a restart. Please close and reopen the app.', 'HIGH');
+              }
+            }, 1500);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : JSON.stringify(err);
+            this.logEvent(`STT_RECOVER_ERR: ${msg}`);
+          }
+        }, 300);
+      }
+    }, 1500);
 
     try {
+      this.recognizerPotentiallyActive = true;
       ExpoSpeechRecognitionModule.start({
         lang: 'en-IN',
         interimResults: true,
         continuous: false,
       });
-      this.logEvent('STT_START_CALLED');
+      this.logEvent(`STT_START_CALLED session=${sessionId}`);
     } catch (err) {
       this.clearListenTimers();
+      this.activeSttSessionId = 0;
+      this.recognizerPotentiallyActive = false;
       const msg = err instanceof Error ? err.message : JSON.stringify(err);
       this.logEvent(`STT_START_ERR: ${msg}`);
       this.notifyDiagnosticError(`STT_START_ERR: ${msg}`);
-      this.speakDirect("I didn't catch that, please try again", 'NORMAL');
+      this.speakListenFailedOnce();
     }
   }
 
@@ -261,6 +548,8 @@ export class VoiceController {
    */
   public async cancelListening(): Promise<void> {
     this.clearListenTimers();
+    this.activeSttSessionId = 0;
+    this.recognizerPotentiallyActive = false;
     this.lastPartialTranscript = '';
     this.logEvent('LISTENING_CANCELLED');
     try {
@@ -268,6 +557,358 @@ export class VoiceController {
     } catch {
       // Ignore abort errors when resetting
     }
+    this.resolveActiveListen([]);
+    this.setState('IDLE');
+  }
+
+  private resolveActiveListen(candidates: string[]): void {
+    const resolver = this.activeListenResolve;
+    if (!resolver) return;
+    this.activeListenResolve = null;
+    resolver(candidates);
+  }
+
+  private waitUntilTtsIdle(): Promise<void> {
+    if (this.state !== 'SPEAKING' && !this.ttsActiveUtterance && this.arbiter.getQueue().length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 12000);
+      this.ttsIdleWaiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  private notifyTtsIdleWaiters(): void {
+    if (this.ttsIdleWaiters.length === 0) return;
+    const waiters = this.ttsIdleWaiters.splice(0, this.ttsIdleWaiters.length);
+    for (const w of waiters) {
+      w();
+    }
+  }
+
+  public async speakAndWait(
+    text: string,
+    priority: SpeechMessage['priority'],
+    subPriority?: number
+  ): Promise<void> {
+    this.arbiter.enqueue({ text, priority, subPriority });
+    await this.waitUntilTtsIdle();
+  }
+
+  public async recreateRecognizer(): Promise<void> {
+    this.logEvent('STT_RECOVER step=nav_destroy');
+    try {
+      ExpoSpeechRecognitionModule.abort();
+    } catch {
+      // ignore
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    this.logEvent('STT_RECOVER step=nav_recreated');
+  }
+
+  public async listenCandidates(timeoutMs: number = 10000): Promise<string[]> {
+    // Never start listening inside the same tick as TTS finish; wait for TTS finish + 300ms
+    await this.waitUntilTtsIdle();
+    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+
+    if (this.state === 'LISTENING') {
+      await this.cancelListening();
+    }
+    await this.wakeService.stopForCommandStt();
+    await this.releasePreviousRecognizer();
+
+    const available = this.checkRecognitionAvailable();
+    if (!available) {
+      this.logEvent('RECOGNIZER_UNAVAILABLE');
+      return [];
+    }
+
+    const hasPermission = await this.ensureSpeechPermission();
+    if (!hasPermission) {
+      this.logEvent('PERMISSION_DENIED');
+      return [];
+    }
+
+    await this.beepAndWait();
+
+    return new Promise<string[]>((resolve) => {
+      this.clearListenTimers();
+      this.lastPartialTranscript = '';
+      this.sttRecoverAttempted = false;
+      this.sttSessionId++;
+      this.activeSttSessionId = this.sttSessionId;
+      this.sttSessionStartedAt = Date.now();
+      this.recognizerPotentiallyActive = true;
+      this.activeListenResolve = resolve;
+      this.setState('LISTENING');
+      this.logEvent(`LISTENING_START (en-IN, max ${Math.round(timeoutMs / 1000)}s, nav)`);
+
+      this.listenTimer = setTimeout(() => {
+        if (this.state !== 'LISTENING') return;
+        this.logEvent(`LISTEN_MAX_${Math.round(timeoutMs / 1000)}S_REACHED`);
+        try {
+          ExpoSpeechRecognitionModule.stop();
+        } catch {
+          // ignore
+        }
+        this.postStopTimer = setTimeout(() => {
+          if (this.state === 'LISTENING') {
+            const partial = this.lastPartialTranscript.trim();
+            this.lastPartialTranscript = '';
+            this.setState('IDLE');
+            this.resolveActiveListen(partial ? [partial] : []);
+          }
+        }, POST_STOP_GRACE_MS);
+      }, timeoutMs);
+
+      this.sttReadyTimer = setTimeout(() => {
+        if (this.state === 'LISTENING' && !this.sttRecoverAttempted) {
+          this.sttRecoverAttempted = true;
+          this.recoveringStt = true;
+          this.logEvent('STT_RECOVER step=destroy');
+          try {
+            ExpoSpeechRecognitionModule.abort();
+          } catch {
+            // ignore
+          }
+          this.sttRecoverTimer = setTimeout(() => {
+            this.recoveringStt = false;
+            if (this.state !== 'LISTENING') return;
+            this.logEvent('STT_RECOVER step=recreate_start');
+            try {
+              ExpoSpeechRecognitionModule.start({
+                lang: 'en-IN',
+                interimResults: true,
+                continuous: false,
+              });
+              this.logEvent('STT_START_CALLED (recover)');
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : JSON.stringify(err);
+              this.logEvent(`STT_RECOVER_ERR: ${msg}`);
+              this.clearListenTimers();
+              this.setState('IDLE');
+              this.resolveActiveListen([]);
+            }
+          }, 300);
+        }
+      }, 1500);
+
+      try {
+        ExpoSpeechRecognitionModule.start({
+          lang: 'en-IN',
+          interimResults: true,
+          continuous: false,
+        });
+        this.logEvent('STT_START_CALLED');
+      } catch (err) {
+        this.clearListenTimers();
+        const msg = err instanceof Error ? err.message : JSON.stringify(err);
+        this.logEvent(`STT_START_ERR: ${msg}`);
+        this.setState('IDLE');
+        this.resolveActiveListen([]);
+      }
+    });
+  }
+
+  public async listenOnce(timeoutMs: number = 7000): Promise<string> {
+    const candidates = await this.listenCandidates(timeoutMs);
+    return candidates[0] ?? '';
+  }
+
+  /**
+   * Called by WakeWordService when "Hey Netra" is detected.
+   * Defers up to 1.5s if TAKE_PHOTO is in progress (W3), pauses speech & active module,
+   * and starts command listening with no beep/delay (W4).
+   */
+  public async handleWakeTriggered(inlineCommand: string | null): Promise<void> {
+    const t0 = Date.now();
+    const wasSpeaking = this.state === 'SPEAKING' || this.ttsActiveUtterance;
+    this.sttRetryUsed = false;
+    this.failureSpokenThisTap = false;
+    // W3: Defer wake until TAKE_PHOTO finishes (max 1.5s)
+    const photoDeadline = t0 + 1500;
+    while (
+      this.registry.getAll().some((m) => m.isTakingPhoto?.() ?? false) &&
+      Date.now() < photoDeadline
+    ) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+
+    // Pause speech and active module without clearing (W3)
+    const pausedSpeech = this.arbiter.pause();
+    const pausedChunks = [...this.pendingChunks];
+    const pausedChunkIdx = this.currentChunkIndex;
+    const pausedTotalChunks = this.totalChunks;
+    this.pendingChunks = [];
+
+    if (this.state === 'SPEAKING') {
+      this.speechCancelled = true;
+      this.performStopSpeaking();
+    }
+
+    const activeMod = this.activeModuleId ? this.registry.get(this.activeModuleId) : undefined;
+    const moduleToken = activeMod?.pause?.() ?? null;
+
+    if (pausedSpeech || pausedChunks.length > 0 || moduleToken) {
+      this.pausedContext = {
+        pausedSpeech,
+        pendingChunks: pausedChunks,
+        currentChunkIndex: pausedChunkIdx,
+        totalChunks: pausedTotalChunks,
+        moduleToken,
+        moduleId: moduleToken?.moduleId ?? this.activeModuleId,
+      };
+      this.wakeService.startPausedTaskTimer();
+    }
+
+    const pauseMs = Date.now() - t0;
+    const taskLabel = this.pausedContext?.moduleId ?? this.activeModuleId ?? 'speech';
+    if (wasSpeaking || this.pausedContext) {
+      this.logEvent(`[WAKE] DETECTED_WHILE_SPEAKING task=${taskLabel} speech_paused_ms=${pauseMs}`);
+      this.logEvent(`[VC] INTERRUPT task=${taskLabel} chunk=${pausedChunkIdx}`);
+    }
+    console.log(`[WAKE] SPEECH_PAUSED ms=${pauseMs}`);
+    this.logEvent(`[WAKE] SPEECH_PAUSED ms=${pauseMs}`);
+
+    if (inlineCommand) {
+      this.wakeService.enterExecuting();
+      this.setState('PROCESSING');
+      await this.handleWakeTranscript(inlineCommand);
+      return;
+    }
+
+    this.wakeService.enterCommandListening();
+    await this.startListening({ fromWake: true, maxMs: 5000, wakeT0: t0 });
+  }
+
+  private async handleWakeTranscript(cleaned: string): Promise<void> {
+    const lower = cleaned.toLowerCase().trim();
+    this.wakeCommandActive = true;
+    this.wakeService.clearPausedTaskTimer();
+    this.wakeService.enterExecuting();
+
+    // W3: During SOS countdown, only listen for stop/cancel or emergency
+    if (this.sosCountingDown) {
+      if (/\b(stop|cancel|abort|no)\b/i.test(lower)) {
+        for (const l of this.listeners) {
+          l.onTranscript?.(cleaned);
+        }
+        this.pausedContext = null;
+        this.setState('IDLE');
+        return;
+      }
+      if (/\bemergency\b|\bhelp me\b/i.test(lower)) {
+        for (const l of this.listeners) {
+          l.onTranscript?.(cleaned);
+        }
+        this.setState('IDLE');
+        return;
+      }
+      this.setState('IDLE');
+      return;
+    }
+
+    // W5: Stop -> clear paused task & speech
+    if (/\b(stop|cancel|stop reading|stop scanning|stop detect)\b/i.test(lower)) {
+      this.pausedContext = null;
+      this.activeModuleId = null;
+      await this.handleTranscriptInternal(cleaned, 'en-IN');
+      return;
+    }
+
+    // W5: Repeat -> restart current chunk
+    if (/^\s*repeat\s*$/i.test(lower) && this.pausedContext) {
+      this.resumePausedContext('repeat');
+      return;
+    }
+
+    // W5: Read again -> take a new photo
+    if (/^\s*read\s+again\s*$/i.test(lower)) {
+      this.pausedContext = null;
+      await this.handleTranscriptInternal('read text', 'en-IN');
+      return;
+    }
+
+    // W5: Setting -> apply and resume
+    const settingAction = parseSettingsVoiceCommand(lower, false);
+    const isReadRate = /\bread\s+(slower|faster)\b/i.test(lower);
+    if (settingAction || isReadRate || (this.wakeSettingHandler && this.wakeSettingHandler(cleaned))) {
+      if (this.pausedContext) {
+        this.pendingResumeAfterSpeech = true;
+      }
+      if (isReadRate) {
+        await this.handleTranscriptInternal(cleaned, 'en-IN');
+      } else {
+        for (const l of this.listeners) {
+          l.onTranscript?.(cleaned);
+        }
+        if (this.state === 'PROCESSING' || this.state === 'LISTENING') {
+          this.setState('IDLE');
+        }
+      }
+      return;
+    }
+
+    // W5: New command -> replace paused task cleanly
+    if (this.pausedContext) {
+      this.pausedContext = null;
+      cameraService.release('wake_new_command');
+    }
+    await this.handleTranscriptInternal(cleaned, 'en-IN');
+  }
+
+  public resumePausedContext(reason: string): void {
+    const ctx = this.pausedContext;
+    this.pausedContext = null;
+    this.pendingResumeAfterSpeech = false;
+    this.wakeService.clearPausedTaskTimer();
+
+    if (!ctx) {
+      if (this.state !== 'IDLE') {
+        this.setState('IDLE');
+      } else {
+        void this.wakeService.restartAfterCommandStt();
+      }
+      return;
+    }
+
+    this.wakeService.enterResuming();
+    const taskName = ctx.moduleId ?? 'speech';
+    const pos = ctx.moduleToken?.position ?? `chunk=${ctx.currentChunkIndex}`;
+    console.log(`[WAKE] RESUME task=${taskName} position=${pos} reason=${reason}`);
+    this.logEvent(`[WAKE] RESUME task=${taskName} position=${pos} reason=${reason}`);
+    this.logEvent(`[VC] RESUME chunk=${ctx.currentChunkIndex} sentence=${ctx.moduleToken?.position ?? 0}`);
+
+    this.speechCancelled = false;
+
+    if (ctx.moduleToken && ctx.moduleId) {
+      const mod = this.registry.get(ctx.moduleId);
+      const resumedMsgs = mod?.resume?.(ctx.moduleToken);
+      if (Array.isArray(resumedMsgs) && resumedMsgs.length > 0) {
+        this.totalChunks = resumedMsgs.length;
+        this.currentChunkIndex = 1;
+        this.pendingChunks = resumedMsgs.slice(1);
+        this.arbiter.enqueue(resumedMsgs[0]);
+        return;
+      }
+    }
+
+    if (ctx.pausedSpeech || ctx.pendingChunks.length > 0) {
+      this.totalChunks = ctx.totalChunks;
+      this.currentChunkIndex = ctx.currentChunkIndex;
+      this.pendingChunks = ctx.pendingChunks;
+      if (ctx.pausedSpeech) {
+        this.arbiter.resume(ctx.pausedSpeech);
+      } else if (this.pendingChunks.length > 0) {
+        const next = this.pendingChunks.shift()!;
+        this.arbiter.enqueue(next);
+      }
+      return;
+    }
+
     this.setState('IDLE');
   }
 
@@ -278,12 +919,32 @@ export class VoiceController {
     if (this.state !== 'LISTENING' && this.state !== 'PROCESSING') return;
 
     const cleaned = transcript.trim();
+    if (this.wakeListenActive) {
+      this.wakeListenActive = false;
+      if (!cleaned) {
+        this.resumePausedContext('empty_transcript');
+        return;
+      }
+      await this.handleWakeTranscript(cleaned);
+      return;
+    }
+
+    await this.handleTranscriptInternal(cleaned, lang);
+  }
+
+  private async handleTranscriptInternal(cleaned: string, lang: string = 'en-IN'): Promise<void> {
     if (!cleaned) {
       this.logEvent('EMPTY_TRANSCRIPT');
       this.notifyDiagnosticError('EMPTY_TRANSCRIPT');
       this.speakDirect("I didn't catch that, please try again", 'NORMAL');
       return;
     }
+
+    const matched = matchIntent(cleaned);
+    if (matched.intent === 'read_text') this.activeModuleId = 'text';
+    else if (matched.intent === 'detect_objects') this.activeModuleId = 'obstacle';
+    else if (matched.intent === 'navigate') this.activeModuleId = 'navigation';
+    else if (matched.intent === 'check_currency') this.activeModuleId = 'currency';
 
     this.speechCancelled = false;
     const sessionId = ++this.readingSessionId;
@@ -295,45 +956,49 @@ export class VoiceController {
     }
 
     let spokeViaCue = false;
-    const messages = await this.registry.dispatchWithFallback(
-      {
-        transcript: cleaned,
-        lang,
-        speakCue: (text, priority, options) => {
-          if (this.speechCancelled || sessionId !== this.readingSessionId) {
-            this.logEvent(`SPEAK_CUE_SKIP: "${text}" reason=cancelled`);
-            return;
-          }
-          spokeViaCue = true;
-          if (priority !== undefined) {
-            this.logEvent(`SPEAK_CUE (${priority}): "${text}"`);
-            const now = Date.now();
-            const expiresAt = priority === 'NORMAL' ? now + 3000 : now + 8000;
-            this.arbiter.enqueue({
-              text,
-              priority,
-              subPriority: options?.subPriority,
-              rate: options?.rate,
-              timestamp: now,
-              expiresAt,
-            });
-          } else {
-            this.logEvent(`SPEAK_CUE: "${text}"`);
-            try {
-              Tts.speak(text);
-            } catch {
-              // non-fatal cue failure
-            }
-          }
-        },
-        logDebug: (msg: string) => {
-          if (typeof __DEV__ !== 'undefined' && __DEV__) {
-            this.logEvent(msg);
-          }
-        },
+    const featureCtx = {
+      transcript: cleaned,
+      lang,
+      speakCue: (
+        text: string,
+        priority?: SpeechMessage['priority'],
+        options?: { subPriority?: number; rate?: number; id?: string; maxAgeMs?: number }
+      ) => {
+        if (this.speechCancelled || sessionId !== this.readingSessionId) {
+          this.logEvent(`SPEAK_CUE_SKIP: "${text}" reason=cancelled`);
+          return;
+        }
+        spokeViaCue = true;
+        const effectivePriority = priority ?? 'NORMAL';
+        const isUntaggedCue = priority === undefined;
+        this.logEvent(`SPEAK_CUE (${effectivePriority}): "${text}"`);
+        const now = Date.now();
+        const expiresAt = options?.maxAgeMs
+          ? now + options.maxAgeMs
+          : effectivePriority === 'NORMAL'
+            ? now + 3000
+            : now + 8000;
+        this.arbiter.enqueue({
+          id: options?.id ?? (isUntaggedCue ? '__cue__' : undefined),
+          text,
+          priority: effectivePriority,
+          subPriority: options?.subPriority,
+          rate: options?.rate,
+          timestamp: now,
+          expiresAt,
+        });
       },
-      10000
-    );
+      logDebug: (msg: string) => {
+        if (typeof __DEV__ !== 'undefined' && __DEV__) {
+          this.logEvent(msg);
+        }
+      },
+    };
+    const isObstacleContinue =
+      this.activeModuleId === 'obstacle' && /^\s*(continue|keep going)\s*$/i.test(cleaned);
+    const messages = isObstacleContinue
+      ? ((await this.registry.get('obstacle')?.handle(featureCtx)) ?? [])
+      : await this.registry.dispatchWithFallback(featureCtx, 10000);
 
     if (this.speechCancelled || sessionId !== this.readingSessionId) {
       this.logEvent('DISPATCH_DROPPED reason=cancelled');
@@ -352,10 +1017,13 @@ export class VoiceController {
         this.speakDirect("I'm not sure. Please try again.", 'NORMAL');
       }
     } else {
+      // Drop any unspoken queued cues before speaking final results
+      this.arbiter.dropQueuedWhere((m) => m.id === '__cue__');
       this.totalChunks = messages.length;
       this.currentChunkIndex = 1;
       this.pendingChunks = messages.slice(1);
       this.logEvent(`CHUNK_START 1/${this.totalChunks}`);
+      this.resetWatchdog('chunk_start', Math.max(10000, messages[0].text.length * 120 + 5000));
       this.arbiter.enqueue(messages[0]);
     }
   }
@@ -364,6 +1032,8 @@ export class VoiceController {
     this.clearTtsFallbackTimer();
     if (this.state !== 'SPEAKING') return;
 
+    this.ttsActiveUtterance = false;
+    this.wakeService.notifyTtsEdge();
     this.logEvent('TTS_EVENT finish');
 
     if (this.speechCancelled) {
@@ -379,12 +1049,19 @@ export class VoiceController {
     if (this.pendingChunks.length > 0 && this.arbiter.getQueue().length < 2) {
       const nextChunk = this.pendingChunks.shift()!;
       this.currentChunkIndex++;
+      if (this.activeModuleId === 'text') {
+        setReadCursor(Math.max(0, this.currentChunkIndex - 1), 0);
+      }
       this.logEvent(`CHUNK_START ${this.currentChunkIndex}/${this.totalChunks}`);
+      this.resetWatchdog('chunk_start', Math.max(10000, nextChunk.text.length * 120 + 5000));
       this.arbiter.enqueue({ ...nextChunk, timestamp: Date.now() });
     }
     const next = this.arbiter.onSpeechEnd();
     if (!next) {
       this.setState('IDLE');
+      this.notifyTtsIdleWaiters();
+    } else {
+      this.resetWatchdog('tts_finish', Math.max(10000, next.text.length * 120 + 5000));
     }
   }
 
@@ -426,6 +1103,7 @@ export class VoiceController {
     } catch {
       // ignore
     }
+    void this.wakeService.destroy();
   }
 
   private checkStartupAvailability(): void {
@@ -455,12 +1133,28 @@ export class VoiceController {
 
   private bindSpeechListeners(): void {
     const subStart = ExpoSpeechRecognitionModule.addListener('start', () => {
-      this.logEvent('STT_EVENT start');
+      if (this.activeSttSessionId === 0) return;
+      if (this.sttReadyTimer) {
+        clearTimeout(this.sttReadyTimer);
+        this.sttReadyTimer = null;
+      }
+      if (this.sttPostRecoverTimer) {
+        clearTimeout(this.sttPostRecoverTimer);
+        this.sttPostRecoverTimer = null;
+      }
+      this.recoveringStt = false;
+      this.logEvent(`STT_EVENT start (onReadyForSpeech) session=${this.activeSttSessionId}`);
+    });
+
+    const subSpeechStart = ExpoSpeechRecognitionModule.addListener('speechstart', () => {
+      if (this.activeSttSessionId === 0) return;
+      this.logEvent('STT_EVENT speechstart (onBeginningOfSpeech)');
     });
 
     const subResult = ExpoSpeechRecognitionModule.addListener(
       'result',
       (e: ExpoSpeechRecognitionResultEvent) => {
+        if (this.activeSttSessionId === 0) return;
         const transcript = e.results?.[0]?.transcript ?? '';
         this.logEvent(`STT_EVENT result isFinal=${e.isFinal} "${transcript}"`);
         if (transcript.trim()) {
@@ -469,7 +1163,20 @@ export class VoiceController {
         if (this.state !== 'LISTENING') return;
         if (e.isFinal) {
           this.clearListenTimers();
+          this.activeSttSessionId = 0;
+          this.recognizerPotentiallyActive = false;
           this.lastPartialTranscript = '';
+          if (this.activeListenResolve) {
+            const allCandidates = (e.results ?? [])
+              .map((r) => r.transcript?.trim() ?? '')
+              .filter((t) => t.length > 0);
+            if (allCandidates.length === 0 && transcript.trim()) {
+              allCandidates.push(transcript.trim());
+            }
+            this.setState('IDLE');
+            this.resolveActiveListen(allCandidates);
+            return;
+          }
           void this.handleTranscript(transcript, 'en-IN');
         }
       }
@@ -480,50 +1187,118 @@ export class VoiceController {
       (e: ExpoSpeechRecognitionErrorEvent) => {
         const detail = `error=${e.error} code=${e.code ?? 'none'} message="${e.message}"`;
         this.logEvent(`STT_EVENT error ${detail}`);
-        if (this.state !== 'LISTENING') return;
+        if (this.releaseWaiterResolve) {
+          this.releaseWaiterResolve();
+          return;
+        }
+        if (this.activeSttSessionId === 0 || this.state !== 'LISTENING') return;
+        if (e.error === 'aborted' && this.recoveringStt) {
+          return;
+        }
+
+        const elapsed = Date.now() - this.sttSessionStartedAt;
         this.clearListenTimers();
+        this.recognizerPotentiallyActive = false;
+        this.activeSttSessionId = 0;
+
+        const partial = this.lastPartialTranscript.trim();
         this.lastPartialTranscript = '';
 
+        if (!partial && elapsed < 1500 && !this.sttRetryUsed && !this.activeListenResolve) {
+          this.logEvent(`[VC] STT_FAILED reason=${e.error} ms=${elapsed}`);
+          this.scheduleInstantRetry();
+          return;
+        }
+
         if (e.error === 'aborted') {
+          if (this.activeListenResolve) {
+            this.setState('IDLE');
+            this.resolveActiveListen([]);
+            return;
+          }
+          if (this.wakeListenActive) {
+            this.wakeListenActive = false;
+            this.resumePausedContext('stt_aborted');
+            return;
+          }
           this.setState('IDLE');
           return;
         }
 
+        if (this.activeListenResolve) {
+          this.setState('IDLE');
+          this.resolveActiveListen([]);
+          return;
+        }
+
+        if (this.wakeListenActive) {
+          this.wakeListenActive = false;
+          this.resumePausedContext('stt_error');
+          return;
+        }
+
         this.notifyDiagnosticError(`STT [${e.error}/${e.code ?? ''}]: ${e.message}`);
-        this.speakDirect("I didn't catch that, please try again", 'NORMAL');
+        this.speakListenFailedOnce();
       }
     );
 
     const subEnd = ExpoSpeechRecognitionModule.addListener('end', () => {
       this.logEvent('STT_EVENT end');
-      if (this.state !== 'LISTENING') return;
+      if (this.releaseWaiterResolve) {
+        this.releaseWaiterResolve();
+        return;
+      }
+      if (this.activeSttSessionId === 0 || this.state !== 'LISTENING') return;
+
+      const elapsed = Date.now() - this.sttSessionStartedAt;
       this.clearListenTimers();
+      this.recognizerPotentiallyActive = false;
+      this.activeSttSessionId = 0;
+
+      if (this.activeListenResolve) {
+        const text = this.lastPartialTranscript.trim();
+        this.lastPartialTranscript = '';
+        this.setState('IDLE');
+        this.resolveActiveListen(text ? [text] : []);
+        return;
+      }
 
       if (this.lastPartialTranscript.trim()) {
         const text = this.lastPartialTranscript;
         this.lastPartialTranscript = '';
         void this.handleTranscript(text, 'en-IN');
+      } else if (elapsed < 1500 && !this.sttRetryUsed) {
+        this.logEvent(`[VC] STT_FAILED reason=instant_end ms=${elapsed}`);
+        this.scheduleInstantRetry();
+      } else if (this.wakeListenActive) {
+        this.wakeListenActive = false;
+        this.resumePausedContext('empty_end');
       } else {
         this.notifyDiagnosticError('STT_END: no speech recognized');
-        this.speakDirect("I didn't catch that, please try again", 'NORMAL');
+        this.speakListenFailedOnce();
       }
     });
 
-    this.speechSubscriptions.push(subStart, subResult, subError, subEnd);
+    this.speechSubscriptions.push(subStart, subSpeechStart, subResult, subError, subEnd);
   }
 
   private bindTtsListeners(): void {
     const onStart = () => {
+      this.ttsActiveUtterance = true;
+      this.wakeService.notifyTtsEdge();
       this.logEvent('TTS_EVENT start');
+      this.resetWatchdog('tts_start');
     };
     const onFinish = () => {
       this.onTtsFinished();
     };
     const onError = () => {
+      this.ttsActiveUtterance = false;
       this.logEvent('TTS_EVENT error');
       this.onTtsFinished();
     };
     const onCancel = () => {
+      this.ttsActiveUtterance = false;
       this.logEvent('TTS_EVENT cancel');
       this.clearTtsFallbackTimer();
     };
@@ -586,17 +1361,78 @@ export class VoiceController {
           const text = this.lastPartialTranscript;
           this.lastPartialTranscript = '';
           void this.handleTranscript(text, 'en-IN');
+        } else if (this.wakeListenActive) {
+          this.wakeListenActive = false;
+          this.resumePausedContext('listen_timeout_5s');
         } else {
+          this.activeSttSessionId = 0;
+          this.recognizerPotentiallyActive = false;
           this.logEvent('STT_NO_RESULT_AFTER_STOP');
           this.notifyDiagnosticError('STT_NO_RESULT_AFTER_STOP (6s)');
-          this.speakDirect("I didn't catch that, please try again", 'NORMAL');
+          this.speakListenFailedOnce();
         }
       }
     }, POST_STOP_GRACE_MS);
   }
 
-  private speakDirect(text: string, priority: SpeechMessage['priority']): void {
-    this.arbiter.enqueue({ text, priority });
+  public speakDirect(
+    text: string,
+    priority: SpeechMessage['priority'],
+    subPriority?: number,
+    options?: { id?: string; maxAgeMs?: number; rate?: number }
+  ): void {
+    // W6: While navigating or scanning, a HIGH/CRITICAL hazard cancels wake listen, speaks hazard, then re-listens once
+    if (
+      this.wakeListenActive &&
+      this.obstacleOrNavActive &&
+      (priority === 'CRITICAL' || (priority === 'HIGH' && /very close|stop/i.test(text)))
+    ) {
+      this.wakeListenActive = false;
+      this.wakeHazardRelistenPending = true;
+      this.clearListenTimers();
+      try {
+        ExpoSpeechRecognitionModule.abort();
+      } catch {
+        // ignore
+      }
+      this.logEvent('[WAKE] HAZARD_INTERRUPT_LISTEN');
+    }
+    const now = Date.now();
+    this.arbiter.enqueue({
+      id: options?.id,
+      text,
+      priority,
+      subPriority,
+      rate: options?.rate,
+      timestamp: now,
+      expiresAt: options?.maxAgeMs ? now + options.maxAgeMs : undefined,
+    });
+  }
+
+  public setSpeechVolume(volume: number): void {
+    try {
+      const ttsAny = Tts as unknown as { setDefaultVolume?: (v: number) => Promise<void> };
+      if (typeof ttsAny.setDefaultVolume === 'function') {
+        void ttsAny.setDefaultVolume(Math.max(0.2, Math.min(1.0, volume)));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public stopSpeaking(): void {
+    this.performStopSpeaking();
+    this.arbiter.flush();
+    if (this.state === 'SPEAKING') {
+      this.setState('IDLE');
+    }
+  }
+
+  public runTranscript(transcript: string, lang: string = 'en-IN'): Promise<void> {
+    if (this.state === 'IDLE') {
+      this.setState('PROCESSING');
+    }
+    return this.handleTranscript(transcript, lang);
   }
 
   private notifyDiagnosticError(detail: string): void {
@@ -608,6 +1444,10 @@ export class VoiceController {
   }
 
   private handleWatchdogTimeout(): void {
+    if (this.ttsActiveUtterance && this.state === 'SPEAKING') {
+      this.resetWatchdog('tts_active', this.activeUtteranceTimeoutMs);
+      return;
+    }
     this.clearListenTimers();
     this.clearTtsFallbackTimer();
     this.lastPartialTranscript = '';
@@ -631,6 +1471,18 @@ export class VoiceController {
 
     if (newState === 'IDLE') {
       this.watchdog.cancel();
+      this.notifyTtsIdleWaiters();
+      if (this.wakeHazardRelistenPending) {
+        this.wakeHazardRelistenPending = false;
+        this.wakeService.enterCommandListening();
+        void this.startListening({ fromWake: true, maxMs: 5000 });
+      } else if (this.pendingResumeAfterSpeech) {
+        this.pendingResumeAfterSpeech = false;
+        this.resumePausedContext('setting');
+      } else if (!this.wakeListenActive) {
+        this.wakeCommandActive = false;
+        void this.wakeService.restartAfterCommandStt();
+      }
     } else {
       this.watchdog.kick();
     }
@@ -641,6 +1493,14 @@ export class VoiceController {
   }
 
   private performSpeak(msg: SpeechMessage): void {
+    this.activeUtteranceTimeoutMs = Math.max(10000, msg.text.length * 120 + 5000);
+    this.wakeService.notifyTtsEdge();
+    this.wakeService.notifyTtsText(msg.text);
+    // Only stop the wake engine while TTS is active if the kill switch is OFF.
+    // Default is ON (keep running so "Hey Netra" works while Netra speaks).
+    if (!getAppSettings().listenWhileSpeaking) {
+      void this.wakeService.stopForTts();
+    }
     this.setState('SPEAKING');
     this.logEvent(`SPEAK (${msg.lang ?? 'en-IN'}): "${msg.text}"`);
 
@@ -657,17 +1517,6 @@ export class VoiceController {
     rate: number = 0.5
   ): Promise<void> {
     this.clearTtsFallbackTimer();
-
-    const wordCount = Math.max(1, text.trim().split(/\s+/).length);
-    const estimatedSpeechMs = Math.max(500, wordCount * 350);
-    const fallbackMs = estimatedSpeechMs + TTS_FALLBACK_BUFFER_MS;
-
-    this.ttsFallbackTimer = setTimeout(() => {
-      if (this.state === 'SPEAKING') {
-        this.logEvent(`TTS_FALLBACK_2S (${fallbackMs}ms)`);
-        this.onTtsFinished();
-      }
-    }, fallbackMs);
 
     try {
       if (this.speechCancelled) {
@@ -691,6 +1540,18 @@ export class VoiceController {
         this.logEvent('SPEAK_ABORTED_AFTER_AWAIT');
         return;
       }
+
+      const wordCount = Math.max(1, text.trim().split(/\s+/).length);
+      const estimatedSpeechMs = Math.max(500, wordCount * 350);
+      const fallbackMs = estimatedSpeechMs + TTS_FALLBACK_BUFFER_MS;
+
+      this.ttsFallbackTimer = setTimeout(() => {
+        if (this.state === 'SPEAKING') {
+          this.logEvent(`TTS_FALLBACK_2S (${fallbackMs}ms)`);
+          this.onTtsFinished();
+        }
+      }, fallbackMs);
+
       Tts.speak(text);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'tts failed';
@@ -700,6 +1561,7 @@ export class VoiceController {
   }
 
   private performStopSpeaking(): void {
+    this.ttsActiveUtterance = false;
     this.clearTtsFallbackTimer();
     this.logEvent('CALL tts.stop()');
     try {
@@ -714,9 +1576,25 @@ export class VoiceController {
       clearTimeout(this.listenTimer);
       this.listenTimer = null;
     }
+    if (this.sttReadyTimer) {
+      clearTimeout(this.sttReadyTimer);
+      this.sttReadyTimer = null;
+    }
+    if (this.sttRecoverTimer) {
+      clearTimeout(this.sttRecoverTimer);
+      this.sttRecoverTimer = null;
+    }
+    if (this.sttPostRecoverTimer) {
+      clearTimeout(this.sttPostRecoverTimer);
+      this.sttPostRecoverTimer = null;
+    }
     if (this.postStopTimer) {
       clearTimeout(this.postStopTimer);
       this.postStopTimer = null;
+    }
+    if (this.instantRetryTimer) {
+      clearTimeout(this.instantRetryTimer);
+      this.instantRetryTimer = null;
     }
   }
 

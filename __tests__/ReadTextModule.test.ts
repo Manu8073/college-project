@@ -1,3 +1,8 @@
+jest.mock('expo-image-manipulator', () => ({
+  manipulateAsync: jest.fn(async (uri: string) => ({ uri, width: 1800, height: 1350 })),
+  SaveFormat: { JPEG: 'jpeg' },
+}));
+
 import { Camera } from 'expo-camera';
 import TextRecognition, { TextRecognitionScript } from '@react-native-ml-kit/text-recognition';
 import { CameraService, CameraPermissionError } from '../src/core/CameraService';
@@ -5,6 +10,7 @@ import {
   chunkText,
   createReadTextModule,
   detectScriptLanguage,
+  evaluateOcrQuality,
   isNoiseText,
 } from '../src/modules/ReadTextModule';
 import { ModuleRegistry } from '../src/core/ModuleRegistry';
@@ -204,7 +210,7 @@ describe('ReadTextModule.handle()', () => {
     const mod = createReadTextModule(cam);
 
     await mod.handle({ transcript: 'read text', lang: 'en-IN', speakCue });
-    expect(speakCue).toHaveBeenCalledWith('Hold the phone steady');
+    expect(speakCue).toHaveBeenCalledWith('Hold the phone steady', 'NORMAL');
   });
 
   test('reads English (Latin) text and sets lang en-IN', async () => {
@@ -258,16 +264,19 @@ describe('ReadTextModule.handle()', () => {
     const mod = createReadTextModule(cam);
     const res = await mod.handle({ transcript: 'read text', lang: 'en-IN' });
 
-    expect(res[0].text).toBe("I couldn't find any text. Try moving closer or adding light.");
+    expect(res[0].text).toBe('Move the phone closer. Say read again.');
   });
 
-  test('returns "Text not recognized" when OCR returns noise', async () => {
+  test('returns unclear OCR message when OCR returns noise or mixed-script garbage', async () => {
     (TextRecognition.recognize as jest.Mock).mockResolvedValue({ text: '### $$$ %%% @@@', blocks: [] });
 
     const mod = createReadTextModule(cam);
     const res = await mod.handle({ transcript: 'read text', lang: 'en-IN' });
 
-    expect(res[0].text).toBe('Text not recognized');
+    expect(res[0].text).toBe('Hold the phone steady. Say read again.');
+    expect(evaluateOcrQuality('ै rel। re। NN e 6ofeel}').passed).toBe(false);
+    expect(evaluateOcrQuality('Hold the paper flat in good light').passed).toBe(true);
+    expect(evaluateOcrQuality('कृपया प्रतीक्षा करें').passed).toBe(true);
   });
 
   test('returns clear message when camera permission is denied', async () => {
@@ -326,10 +335,13 @@ describe('ReadTextModule + VoiceController integration (chunking, stop mid-read,
     });
     await flushMicrotasks();
 
-    // First chunk spoken
+    // Cue spoken first -> finish cue -> chunk 1 starts (stays SPEAKING throughout)
     expect(controller.getState()).toBe('SPEAKING');
-    const firstSpeakCallCount = (Tts.speak as jest.Mock).mock.calls.length;
-    expect(firstSpeakCallCount).toBeGreaterThanOrEqual(2); // cue + chunk 1
+    expect(Tts.speak).toHaveBeenCalledWith('Hold the phone steady');
+    emitTtsEvent('tts-finish');
+    await flushMicrotasks();
+    expect(controller.getState()).toBe('SPEAKING');
+    expect((Tts.speak as jest.Mock).mock.calls.length).toBeGreaterThanOrEqual(2); // cue + chunk 1
 
     // Finish chunk 1 -> chunk 2 starts
     emitTtsEvent('tts-finish');
@@ -413,7 +425,10 @@ describe('ReadTextModule + VoiceController integration (chunking, stop mid-read,
     });
     await flushMicrotasks();
 
-    // Chunk 1 spoken -> finish chunk 1 -> chunk 2 starts
+    // Cue spoken -> finish cue -> chunk 1 -> finish chunk 1 -> chunk 2 starts
+    expect(controller.getState()).toBe('SPEAKING');
+    emitTtsEvent('tts-finish');
+    await flushMicrotasks();
     expect(controller.getState()).toBe('SPEAKING');
     emitTtsEvent('tts-finish');
     await flushMicrotasks();
@@ -449,6 +464,10 @@ describe('ReadTextModule + VoiceController integration (chunking, stop mid-read,
     });
     await flushMicrotasks();
 
+    expect(controller.getState()).toBe('SPEAKING');
+    expect(Tts.speak).toHaveBeenCalledWith('Hold the phone steady');
+    emitTtsEvent('tts-finish');
+    await flushMicrotasks();
     expect(controller.getState()).toBe('SPEAKING');
     expect(Tts.speak).toHaveBeenCalledWith('Fresh new page');
     emitTtsEvent('tts-finish');

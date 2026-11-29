@@ -27,13 +27,36 @@ export interface FeatureContext {
   speakCue?: (
     text: string,
     priority?: SpeechPriority,
-    options?: { subPriority?: number; rate?: number }
+    options?: { subPriority?: number; rate?: number; id?: string; maxAgeMs?: number }
   ) => void;
   logDebug?: (msg: string) => void;
+}
+
+export interface ModulePauseToken {
+  moduleId: string;
+  pausedAt: number;
+  position?: string;
+  data?: unknown;
 }
 
 export interface FeatureModule {
   id: string;
   intents: string[];
   handle(ctx: FeatureContext): Promise<SpeechMessage[]>;
+  pause?(): ModulePauseToken | null;
+  resume?(token: ModulePauseToken): Promise<SpeechMessage[] | void> | SpeechMessage[] | void;
+  isTakingPhoto?(): boolean;
+}
+
+let readCursorState = { chunkIndex: 0, sentenceIndex: 0 };
+
+export function setReadCursor(chunkIndex: number, sentenceIndex: number = 0): void {
+  readCursorState = {
+    chunkIndex: Math.max(0, chunkIndex),
+    sentenceIndex: Math.max(0, sentenceIndex),
+  };
+}
+
+export function getReadCursor(): { chunkIndex: number; sentenceIndex: number } {
+  return { ...readCursorState };
 }

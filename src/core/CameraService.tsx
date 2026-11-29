@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { StyleSheet, Text, View, ViewStyle } from 'react-native';
 import { Camera } from 'expo-camera';
 import {
   Camera as VisionCamera,
@@ -9,6 +9,7 @@ import {
 import { useResizePlugin } from 'vision-camera-resize-plugin';
 import { Worklets, useSharedValue } from 'react-native-worklets-core';
 import { HybridObject, NitroModules } from 'react-native-nitro-modules';
+import { File } from 'expo-file-system';
 import { Frame } from './FeatureModule';
 import { OBSTACLE_DEBUG_SAVE_FRAMES } from '../modules/obstacle/obstacleConstants';
 
@@ -58,6 +59,13 @@ export class CameraPermissionError extends Error {
   }
 }
 
+export class CameraCaptureError extends Error {
+  constructor(message: string = 'The camera could not take a photo') {
+    super(message);
+    this.name = 'CameraCaptureError';
+  }
+}
+
 export interface CameraRefLike {
   takePictureAsync: (options?: {
     quality?: number;
@@ -92,6 +100,69 @@ export class CameraService {
   private photoCaptureActive = false;
   private photoListeners: Set<(active: boolean) => void> = new Set();
   private debugLogCallback: ((msg: string) => void) | null = null;
+  private hostMounted = false;
+  private cameraInitialized = false;
+  private cameraStarted = false;
+  private readyWaiters: Array<() => void> = [];
+
+  public logCam(msg: string): void {
+    const ts = new Date().toISOString();
+    console.log(`[CAM] ${ts} ${msg}`);
+  }
+
+  public markHostMounted(mounted: boolean): void {
+    this.hostMounted = mounted;
+    if (!mounted) {
+      this.cameraInitialized = false;
+      this.cameraStarted = false;
+    }
+  }
+
+  public markCameraInitialized(initialized: boolean): void {
+    this.cameraInitialized = initialized;
+    if (initialized && this.cameraStarted) {
+      this.flushReadyWaiters();
+    }
+  }
+
+  public markCameraStarted(started: boolean): void {
+    this.cameraStarted = started;
+    if (started && this.cameraInitialized) {
+      this.flushReadyWaiters();
+    }
+  }
+
+  private flushReadyWaiters(): void {
+    const waiters = this.readyWaiters.splice(0, this.readyWaiters.length);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private waitForCameraReady(timeoutMs: number = 3000): Promise<boolean> {
+    if (!this.hostMounted) {
+      return Promise.resolve(true);
+    }
+    if (this.cameraInitialized && this.cameraStarted && this.cameraRef) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let done = false;
+      const onReady = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        this.readyWaiters = this.readyWaiters.filter((w) => w !== onReady);
+        resolve(false);
+      }, timeoutMs);
+      this.readyWaiters.push(onReady);
+    });
+  }
 
   public subscribePhotoState(listener: (active: boolean) => void): () => void {
     this.photoListeners.add(listener);
@@ -217,18 +288,39 @@ export class CameraService {
    * Capture a single photo frame. Throws CameraPermissionError if permission is denied.
    */
   public async capturePhoto(): Promise<Frame> {
+    this.logCam('CAPTURE_START');
     const granted = await this.ensurePermission();
     if (!granted) {
+      this.logCam('TAKE_PHOTO_ERR permission_denied');
       throw new CameraPermissionError('Camera permission is needed to take a photo.');
     }
 
     if (!this.cameraRef) {
-      throw new Error('Camera is not ready.');
+      this.logCam('TAKE_PHOTO_ERR cameraRef_null');
+      throw new CameraCaptureError('Camera is not ready.');
     }
 
     this.active = true;
+    if (!this.streamActive) {
+      // Ensure waitForCameraReady waits for a fresh onStarted after isActive -> true
+      this.cameraStarted = false;
+    }
     this.setPhotoCaptureActive(true);
     try {
+      const ready = await this.waitForCameraReady(3000);
+      this.logCam(
+        ready
+          ? `CAMERA_READY initialized=${this.cameraInitialized} started=${this.cameraStarted}`
+          : `CAMERA_READY_TIMEOUT initialized=${this.cameraInitialized} started=${this.cameraStarted}`
+      );
+      if (this.hostMounted && !this.cameraInitialized) {
+        throw new CameraCaptureError('Camera did not initialize in time.');
+      }
+      if (this.hostMounted) {
+        this.logCam('SETTLE 400ms');
+        await new Promise<void>((resolve) => setTimeout(resolve, 400));
+      }
+
       const photo = await withTimeout(
         this.cameraRef.takePictureAsync({
           quality: 0.7,
@@ -239,8 +331,20 @@ export class CameraService {
       );
 
       if (!photo || !photo.uri) {
-        throw new Error('Failed to capture photo.');
+        this.logCam('TAKE_PHOTO_ERR empty_photo');
+        throw new CameraCaptureError('Failed to capture photo.');
       }
+
+      let sizeBytes = -1;
+      try {
+        const f = new File(photo.uri);
+        sizeBytes = typeof f.size === 'number' ? f.size : -1;
+      } catch {
+        // ignore size lookup errors
+      }
+      this.logCam(
+        `TAKE_PHOTO_OK uri=${photo.uri} w=${photo.width} h=${photo.height} sizeBytes=${sizeBytes}`
+      );
 
       return {
         uri: photo.uri,
@@ -248,6 +352,13 @@ export class CameraService {
         height: photo.height,
         timestamp: Date.now(),
       };
+    } catch (err) {
+      if (err instanceof CameraPermissionError || err instanceof CameraCaptureError) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logCam(`TAKE_PHOTO_ERR ${msg}`);
+      throw new CameraCaptureError(msg);
     } finally {
       this.setPhotoCaptureActive(false);
     }
@@ -526,8 +637,10 @@ const VisionFrameHost: React.FC<{ streaming: boolean; capturingPhoto: boolean }>
   }, []);
 
   useEffect(() => {
+    cameraService.markHostMounted(true);
     cameraService.logObs(`CAMERA_MOUNTED device=${device?.id ?? 'none'}`);
     return () => {
+      cameraService.markHostMounted(false);
       cameraService.logObs('CAMERA_UNMOUNTED');
     };
   }, [device?.id]);
@@ -566,7 +679,7 @@ const VisionFrameHost: React.FC<{ streaming: boolean; capturingPhoto: boolean }>
   }
 
   return (
-    <View style={StyleSheet.absoluteFill}>
+    <View style={isActive ? StyleSheet.absoluteFill : styles.hiddenCamera}>
       <VisionCamera
         ref={visionRef}
         style={StyleSheet.absoluteFill}
@@ -576,18 +689,19 @@ const VisionFrameHost: React.FC<{ streaming: boolean; capturingPhoto: boolean }>
         pixelFormat="yuv"
         frameProcessor={attachedFrameProcessor}
         onInitialized={() => {
-          // Guard: VisionCamera can fire these after isActive=false (async init delay).
-          // Log them but take no action when we are not streaming.
+          cameraService.markCameraInitialized(true);
           cameraService.logObs(
             `CAMERA_ON_INITIALIZED device=${device.id} streaming=${cameraService.isStreaming()}`
           );
         }}
         onStarted={() => {
+          cameraService.markCameraStarted(true);
           cameraService.logObs(
             `CAMERA_ON_STARTED device=${device.id} streaming=${cameraService.isStreaming()}`
           );
         }}
         onStopped={() => {
+          cameraService.markCameraStarted(false);
           cameraService.logObs(`CAMERA_ON_STOPPED device=${device.id}`);
         }}
         onError={(err) => {
@@ -599,16 +713,20 @@ const VisionFrameHost: React.FC<{ streaming: boolean; capturingPhoto: boolean }>
           }
         }}
       />
-      {streaming ? <View style={styles.blackOverlay} /> : null}
     </View>
   );
 };
 
 /**
- * Background Camera host mounted once by App.tsx so CameraService
- * owns VisionCamera for both live obstacle frames and still photo capture.
+ * Single Camera host mounted once so CameraService owns VisionCamera
+ * for live obstacle frames, navigation obstacle preview, and still photo capture.
+ * Renders full-bleed preview when active, and a clear "Camera off" card when idle.
  */
-export const CameraHost: React.FC<{ hasPermission: boolean }> = ({ hasPermission }) => {
+export const CameraHost: React.FC<{
+  hasPermission: boolean;
+  style?: ViewStyle;
+  children?: React.ReactNode;
+}> = ({ hasPermission, style, children }) => {
   const [streaming, setStreaming] = useState(cameraService.isStreaming());
   const [capturingPhoto, setCapturingPhoto] = useState(false);
 
@@ -621,23 +739,43 @@ export const CameraHost: React.FC<{ hasPermission: boolean }> = ({ hasPermission
     };
   }, []);
 
-  if (!hasPermission) {
-    return null;
-  }
+  const isCameraActive = hasPermission && (streaming || capturingPhoto);
 
   return (
     <View
-      style={streaming ? styles.streamingCamera : styles.hiddenCamera}
-      pointerEvents="none"
-      importantForAccessibility="no-hide-descendants"
-      accessibilityElementsHidden={true}
+      style={[styles.hostContainer, style]}
+      accessible={true}
+      accessibilityLabel={isCameraActive ? 'Live camera preview' : 'Camera off'}
     >
-      <VisionFrameHost streaming={streaming} capturingPhoto={capturingPhoto} />
+      {hasPermission ? (
+        <VisionFrameHost streaming={streaming} capturingPhoto={capturingPhoto} />
+      ) : null}
+
+      {!isCameraActive ? (
+        <View style={styles.cameraOffCard}>
+          <Text style={styles.cameraOffText}>
+            {hasPermission ? 'Camera off' : 'Camera permission needed'}
+          </Text>
+        </View>
+      ) : null}
+
+      {isCameraActive ? children : null}
     </View>
   );
 };
 
 const styles = StyleSheet.create({
+  hostContainer: {
+    width: '100%',
+    flex: 1,
+    backgroundColor: '#000000',
+    borderRadius: 16,
+    overflow: 'hidden',
+    borderWidth: 2,
+    borderColor: '#FFD400',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
   hiddenCamera: {
     position: 'absolute',
     width: 1,
@@ -645,24 +783,18 @@ const styles = StyleSheet.create({
     opacity: 0,
     overflow: 'hidden',
   },
-  streamingCamera: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: '#000000',
+  cameraOffCard: {
+    paddingHorizontal: 24,
+    paddingVertical: 16,
+    borderRadius: 12,
+    backgroundColor: '#121212',
+    borderWidth: 1,
+    borderColor: '#FFD400',
   },
-  blackOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: '#000000',
-  },
-  preview: {
-    width: 1,
-    height: 1,
+  cameraOffText: {
+    color: '#FFFFFF',
+    fontSize: 28,
+    fontWeight: '700',
+    textAlign: 'center',
   },
 });

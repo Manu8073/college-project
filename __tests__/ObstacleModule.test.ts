@@ -30,6 +30,7 @@ import {
 jest.mock('react-native', () => ({
   StyleSheet: { create: (s: Record<string, unknown>) => s },
   View: 'View',
+  Vibration: { vibrate: jest.fn() },
 }));
 
 jest.mock('expo-camera', () => ({
@@ -563,14 +564,15 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
     await cam.emitFrame();
     expect(speakCue.mock.calls.length).toBe(countBefore);
 
-    // Frame 5: distance changes to very close, but within cooldown (2s) — suppressed
-    now += 500;
+    // Frame 5-7: past 1.5s critical cooldown, distance changes to very close.
+    // Note: the 1500ms gap itself has fps < 2 (slow_fps), so emit 2 normal-fps frames
+    // at 200ms after the gap so GuidanceSpeaker sees 2 consecutive very_close frames.
+    now += 1500;
     nextDet = [makeObstacleDet({ distance: 'very close', heightRatio: 0.6 })];
     await cam.emitFrame();
-    expect(speakCue.mock.calls.length).toBe(countBefore);
-
-    // Frame 6: past 2s cooldown, distance still very close — speaks again
-    now += 2500;
+    now += 200;
+    await cam.emitFrame();
+    now += 200;
     await cam.emitFrame();
     const hazardCalls2 = (speakCue.mock.calls as string[][]).filter((c) => c[0] !== 'Scanning for obstacles.');
     expect(hazardCalls2.length).toBeGreaterThan(1);
@@ -683,21 +685,23 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
     const mod = createObstacleModule({ camera: cam as unknown as CameraService, detector, now: () => now });
     await mod.handle({ transcript: 'detect objects', lang: 'en-IN', speakCue });
 
-    // Confirm desk -> "Table ahead, very close" at HIGH priority
+    // Confirm desk -> C11 GuidanceSpeaker speaks structured stop sentence at CRITICAL
     await cam.emitFrame(); now += 10;
     await cam.emitFrame(); now += 10;
     await cam.emitFrame();
-    expect(speakCue).toHaveBeenCalledWith('Table ahead, very close', 'HIGH', expect.any(Object));
+    expect(speakCue).toHaveBeenCalledWith(
+      'Table ahead, very close. Stop. Right looks clearer.',
+      'CRITICAL',
+      expect.any(Object)
+    );
 
     const countAtFirst = speakCue.mock.calls.length;
 
-    // 2.5s later: even if another object briefly appeared or dining table (30) is seen as 'table',
-    // "Table ahead, very close" must NOT repeat within 10s
-    now += 2500;
+    // 2.5s later (keeping fps >= 2): duplicate within 6s must NOT repeat
     nextDet = [
       makeObstacleDet({
-        classId: 30,
-        label: 'dining table',
+        classId: 11,
+        label: 'desk',
         friendlyName: 'table',
         group: 'hazard',
         box: { x1: 200, y1: 100, x2: 400, y2: 700 },
@@ -706,14 +710,17 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
         heightRatio: 0.5,
       }),
     ];
-    await cam.emitFrame();
-    await cam.emitFrame();
-    await cam.emitFrame();
+    for (let i = 0; i < 10; i++) {
+      now += 250;
+      await cam.emitFrame();
+    }
     expect(speakCue.mock.calls.length).toBe(countAtFirst);
 
-    // After 10s from first alert, it may repeat if still present
-    now += 8000; // total > 10s
-    await cam.emitFrame();
+    // After > 6s from first alert (keeping fps >= 2), it may repeat if still present
+    for (let i = 0; i < 16; i++) {
+      now += 250;
+      await cam.emitFrame();
+    }
     expect(speakCue.mock.calls.length).toBe(countAtFirst + 1);
   });
 
@@ -757,7 +764,7 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
     expect(speakCue).toHaveBeenCalledWith('Obstacle detection failed. Please try again.', 'HIGH');
   });
 
-  test('auto-stops after 60 seconds with spoken message', async () => {
+  test('auto-stops after 5 minutes with 4:30 warning and continue support (not in Navigation)', async () => {
     const cam = makeMockCamera();
     const detector: ObstacleDetector = {
       isLoaded: () => true,
@@ -768,13 +775,26 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
     const mod = createObstacleModule({
       camera: cam as unknown as CameraService,
       detector,
-      autoStopMs: 60000,
+      autoStopMs: 300000,
     });
 
     await mod.handle({ transcript: 'detect objects', lang: 'en-IN', speakCue });
-    jest.advanceTimersByTime(60000);
+    jest.advanceTimersByTime(270000);
+    expect(speakCue).toHaveBeenCalledWith(
+      'Scan will stop in 30 seconds. Say continue to keep going.',
+      'HIGH'
+    );
+    expect(cam.stopFrameStream).not.toHaveBeenCalled();
+
+    // Saying "continue" restarts the 5-minute timer
+    const contRes = await mod.handle({ transcript: 'continue', lang: 'en-IN', speakCue });
+    expect(contRes[0]?.text).toBe('Continuing obstacle scan.');
+    jest.advanceTimersByTime(40000); // past original 300s mark, but restarted!
+    expect(cam.stopFrameStream).not.toHaveBeenCalled();
+
+    jest.advanceTimersByTime(260000); // full 300s after continue -> stops
     expect(cam.stopFrameStream).toHaveBeenCalled();
-    expect(speakCue).toHaveBeenCalledWith('Obstacle scan stopped after 60 seconds.');
+    expect(speakCue).toHaveBeenCalledWith('Obstacle scan stopped after 5 minutes.');
   });
 
   test('large surface distance uses bottom edge + height and suppresses repeat for 10s', async () => {
@@ -786,6 +806,9 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
 
     let now = 1000;
     const cam = makeMockCamera();
+    // Wide desk covering all 3 lanes (x1=20, x2=300 of 320px wide).
+    // With distance='close' (not very close), GuidanceSpeaker (all-3-blocked path)
+    // now says "Table ahead, close. Left looks clearer." (not "very close. Stop.").
     const deskDet = {
       classId: 11,
       label: 'desk',
@@ -811,24 +834,38 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
     await mod.handle({ transcript: 'detect objects', lang: 'en-IN', speakCue });
     speakCue.mockClear();
 
-    // 3 frames for 2-of-4 confirmation
-    await cam.emitFrame();
+    // 3 frames for 2-of-4 confirmation + 2-frame GuidanceSpeaker stability (use frameHeight=100 matching box y2=75)
+    const p100 = makePayload({ frameWidth: 320, frameHeight: 100 });
+    await cam.emitFrame(p100);
     now += 300;
-    await cam.emitFrame();
+    await cam.emitFrame(p100);
     now += 300;
-    await cam.emitFrame();
-    expect(speakCue).toHaveBeenCalledWith('Table ahead, close', 'HIGH', expect.any(Object));
+    await cam.emitFrame(p100);
+    // J3: All 3 lanes blocked, distance='close' -> "Table ahead, close. Stop. No clear way." at CRITICAL
+    expect(speakCue).toHaveBeenCalledWith(
+      'Table ahead, close. Stop. No clear way.',
+      'CRITICAL',
+      expect.any(Object)
+    );
     speakCue.mockClear();
 
-    // 7s later (< 10s) -> suppressed even though > 6s
-    now += 7000;
-    await cam.emitFrame();
+    // 4s later (< 6s duplicate suppression) -> suppressed (keep fps >= 2)
+    for (let i = 0; i < 16; i++) {
+      now += 250;
+      await cam.emitFrame(p100);
+    }
     expect(speakCue).not.toHaveBeenCalled();
 
-    // 10.5s after first alert -> allowed again
-    now += 3500;
-    await cam.emitFrame();
-    expect(speakCue).toHaveBeenCalledWith('Table ahead, close', 'HIGH', expect.any(Object));
+    // > 6s after first alert -> allowed again
+    for (let i = 0; i < 10; i++) {
+      now += 250;
+      await cam.emitFrame(p100);
+    }
+    expect(speakCue).toHaveBeenCalledWith(
+      'Table ahead, close. Stop. No clear way.',
+      'CRITICAL',
+      expect.any(Object)
+    );
   });
 
   test('person/animal prioritizes ahead of other hazards in pickPriorityObstacle and SpeechArbiter', () => {
@@ -882,6 +919,19 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
       classIds: null,
       closestSupported: 'extension cord',
     });
+    expect(parseFindQuery('find charging socket in front of me')).toMatchObject({
+      targetName: 'charging socket',
+      classIds: null,
+    });
+    expect(parseFindQuery('find bottle on my left')).toMatchObject({
+      targetName: 'bottle',
+      classIds: [5],
+    });
+    expect(parseFindQuery('detect bucket')).toMatchObject({
+      targetName: 'bucket',
+      classIds: [44, 35],
+    });
+    expect(parseFindQuery('detect objects')).toBeNull();
 
     // Unsupported object -> immediate reply, no camera stream
     const cam0 = makeMockCamera();
@@ -1032,5 +1082,782 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
 
     expect(speakCue).toHaveBeenCalledWith('Plant ahead, close', 'NORMAL', expect.any(Object));
     expect(speakCue).not.toHaveBeenCalledWith(expect.stringContaining('Lamp'), expect.anything(), expect.anything());
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // C11 — Structured spoken guidance in standalone detect mode + nav regression
+  // ═════════════════════════════════════════════════════════════════════════
+
+  describe('C11 — structured spoken guidance & navigation regression', () => {
+    test('detect mode: blocked left, blocked centre (very close), both sides, 3 clear frames, fps < 2', async () => {
+      let now = 1000;
+      const cam = makeMockCamera();
+      let dets: ObstacleDetection[] = [];
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => dets,
+      };
+      const speakCue = jest.fn();
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({ transcript: 'detect objects', lang: 'en-IN', speakCue });
+      speakCue.mockClear();
+
+      // 1) Blocked left (chair on left, close)
+      dets = [
+        makeObstacleDet({
+          classId: 2,
+          label: 'chair',
+          friendlyName: 'chair',
+          group: 'hazard',
+          box: { x1: 10, y1: 180, x2: 190, y2: 430 },
+          direction: 'left',
+          distance: 'close',
+          heightRatio: 0.52,
+        }),
+      ];
+      await cam.emitFrame(); now += 200;
+      await cam.emitFrame(); now += 200;
+      await cam.emitFrame();
+      expect(speakCue).toHaveBeenLastCalledWith(
+        'Chair on your left, close. Path looks clear on your right.',
+        'HIGH',
+        expect.any(Object)
+      );
+
+      // 2) Blocked centre very close (person ahead, very close) -> CRITICAL
+      speakCue.mockClear();
+      dets = [
+        makeObstacleDet({
+          classId: 0,
+          label: 'person',
+          friendlyName: 'person',
+          group: 'hazard',
+          box: { x1: 220, y1: 160, x2: 420, y2: 460 },
+          direction: 'ahead',
+          distance: 'very close',
+          heightRatio: 0.65,
+        }),
+      ];
+      now += 200; await cam.emitFrame();
+      now += 200; await cam.emitFrame();
+      now += 200; await cam.emitFrame();
+      expect(speakCue).toHaveBeenLastCalledWith(
+        expect.stringMatching(/^Person ahead, very close\. Stop\. (Left|Right) looks clearer\.$/),
+        'CRITICAL',
+        expect.any(Object)
+      );
+
+      // 3) Both sides blocked, centre clear
+      speakCue.mockClear();
+      dets = [
+        makeObstacleDet({
+          classId: 2,
+          label: 'chair',
+          friendlyName: 'chair',
+          group: 'hazard',
+          box: { x1: 0, y1: 180, x2: 180, y2: 430 },
+          direction: 'left',
+          distance: 'close',
+          heightRatio: 0.52,
+        }),
+        makeObstacleDet({
+          classId: 2,
+          label: 'chair',
+          friendlyName: 'chair',
+          group: 'hazard',
+          box: { x1: 460, y1: 180, x2: 640, y2: 430 },
+          direction: 'right',
+          distance: 'close',
+          heightRatio: 0.52,
+        }),
+      ];
+      // Wait past 2.5s normal cooldown (keeping fps >= 2) before normal "both sides" sentence
+      for (let i = 0; i < 11; i++) {
+        now += 250;
+        await cam.emitFrame();
+      }
+      expect(speakCue).toHaveBeenLastCalledWith(
+        'Obstacles on both sides. Slow down.',
+        'HIGH',
+        expect.any(Object)
+      );
+
+      // 4) 3 consecutive clear frames -> "Path looks clear ahead." (wait past 2.5s normal cooldown)
+      speakCue.mockClear();
+      dets = [];
+      for (let i = 0; i < 12; i++) {
+        now += 250;
+        await cam.emitFrame();
+      }
+      expect(speakCue).toHaveBeenCalledWith(
+        'Path looks clear ahead.',
+        'HIGH',
+        expect.any(Object)
+      );
+
+      // 5) FPS < 2 -> "Scanning is slow. Walk very slowly." (wait past 2.5s normal cooldown + 2 consecutive slow frames)
+      speakCue.mockClear();
+      for (let i = 0; i < 4; i++) {
+        now += 700; // 1.4 FPS
+        await cam.emitFrame();
+      }
+      expect(speakCue).toHaveBeenLastCalledWith(
+        'Scanning is slow. Walk very slowly.',
+        'HIGH',
+        expect.any(Object)
+      );
+    });
+
+    test('detect mode: duplicate suppression, 2-object limit, forbidden words', async () => {
+      let now = 1000;
+      const cam = makeMockCamera();
+      const dets: ObstacleDetection[] = [
+        makeObstacleDet({
+          classId: 0,
+          label: 'person',
+          friendlyName: 'person',
+          group: 'hazard',
+          box: { x1: 20, y1: 180, x2: 180, y2: 430 },
+          direction: 'left',
+          distance: 'close',
+          heightRatio: 0.52,
+        }),
+        makeObstacleDet({
+          classId: 2,
+          label: 'chair',
+          friendlyName: 'chair',
+          group: 'hazard',
+          box: { x1: 240, y1: 200, x2: 390, y2: 410 },
+          direction: 'ahead',
+          distance: 'far',
+          heightRatio: 0.44,
+        }),
+        makeObstacleDet({
+          classId: 11,
+          label: 'table',
+          friendlyName: 'table',
+          group: 'hazard',
+          box: { x1: 450, y1: 200, x2: 600, y2: 400 },
+          direction: 'right',
+          distance: 'far',
+          heightRatio: 0.4,
+        }),
+      ];
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => dets,
+      };
+      const speakCue = jest.fn();
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({ transcript: 'detect objects', lang: 'en-IN', speakCue });
+      speakCue.mockClear();
+
+      await cam.emitFrame(); now += 200;
+      await cam.emitFrame(); now += 200;
+      await cam.emitFrame();
+
+      expect(speakCue).toHaveBeenCalledTimes(1);
+      const sentence = speakCue.mock.calls[0][0] as string;
+      expect(sentence).toContain('Person');
+      expect(sentence).toContain('Chair');
+      expect(sentence).not.toContain('Table'); // max 2 objects
+      expect(sentence.toLowerCase()).not.toMatch(/\b(safe|free|nothing there|all clear)\b/);
+
+      // Duplicate within 6s is suppressed (keep fps >= 2)
+      for (let i = 0; i < 10; i++) {
+        now += 300;
+        await cam.emitFrame();
+      }
+      expect(speakCue).toHaveBeenCalledTimes(1);
+    });
+
+    test('detect mode: stale sentence (> 2s) is dropped and not spoken', async () => {
+      let now = 1000;
+      const cam = makeMockCamera();
+      const det = makeObstacleDet({
+        classId: 2,
+        label: 'chair',
+        friendlyName: 'chair',
+        group: 'hazard',
+        box: { x1: 220, y1: 160, x2: 420, y2: 460 },
+        direction: 'ahead',
+        distance: 'very close',
+        heightRatio: 0.65,
+      });
+      let frameIdx = 0;
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => {
+          frameIdx++;
+          if (frameIdx === 3) {
+            now += 1800; // simulate >1.5s detector lag on the 2nd GuidanceSpeaker frame
+          }
+          return [det];
+        },
+      };
+      const speakCue = jest.fn();
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({ transcript: 'detect objects', lang: 'en-IN', speakCue });
+      speakCue.mockClear();
+
+      await cam.emitFrame(); now += 200; // tracker=1
+      await cam.emitFrame(); now += 200; // tracker=2, speaker=1 (held)
+      await cam.emitFrame();             // lag >1.5s -> DROPPED_STALE, not committed
+
+      expect(speakCue).not.toHaveBeenCalled();
+
+      // Next valid frames (fps >= 2) speak immediately — not delayed by stale drop
+      now += 200;
+      await cam.emitFrame();
+      now += 200;
+      await cam.emitFrame();
+      expect(speakCue).toHaveBeenCalledTimes(1);
+      expect(speakCue).toHaveBeenCalledWith(
+        'Chair ahead, very close. Stop. Right looks clearer.',
+        'CRITICAL',
+        expect.any(Object)
+      );
+    });
+
+    test('detect mode: hazard guidance interrupts everyday NORMAL speech via SpeechArbiter', () => {
+      const { SpeechArbiter } = require('../src/core/SpeechArbiter');
+      const spoken: string[] = [];
+      const interrupted = jest.fn();
+      const arbiter = new SpeechArbiter({
+        onSpeak: (m: { text: string }) => spoken.push(m.text),
+        onInterrupt: interrupted,
+      });
+
+      arbiter.enqueue({ text: 'Bottle ahead, close', priority: 'NORMAL' }, 1000);
+      arbiter.enqueue(
+        { text: 'Chair ahead, very close. Stop. Left looks clearer.', priority: 'CRITICAL' },
+        1100
+      );
+
+      expect(interrupted).toHaveBeenCalledTimes(1);
+      expect(spoken[spoken.length - 1]).toBe('Chair ahead, very close. Stop. Left looks clearer.');
+    });
+
+    test('navigation regression: nav_walk produces identical sentences & speech calls', async () => {
+      const cam = makeMockCamera();
+      let now = 1000;
+      const dets: ObstacleDetection[] = [
+        makeObstacleDet({
+          classId: 0,
+          label: 'person',
+          friendlyName: 'person',
+          group: 'hazard',
+          box: { x1: 220, y1: 160, x2: 420, y2: 460 },
+          direction: 'ahead',
+          distance: 'very close',
+          heightRatio: 0.65,
+        }),
+      ];
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => dets,
+      };
+      const speakCue = jest.fn();
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({ transcript: 'nav_walk', lang: 'en-IN', speakCue });
+      // nav_walk does not speak "Scanning for obstacles."
+      expect(speakCue).not.toHaveBeenCalled();
+
+      await cam.emitFrame(); now += 200;
+      await cam.emitFrame(); now += 200;
+      await cam.emitFrame();
+
+      expect(speakCue).toHaveBeenCalledTimes(1);
+      expect(speakCue).toHaveBeenCalledWith(
+        expect.stringMatching(/^Person ahead, very close\. Stop\. (Left|Right) looks clearer\.$/),
+        'CRITICAL',
+        expect.objectContaining({ subPriority: 4 })
+      );
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // C12 — One obstacle engine + vibration parity for Detect & Navigation
+  // ═════════════════════════════════════════════════════════════════════════
+
+  describe('C12 — Navigation vs Detect parity & shared vibration', () => {
+    async function runFrameSequence(transcript: 'nav_walk' | 'detect objects') {
+      const { Vibration } = require('react-native');
+      (Vibration.vibrate as jest.Mock).mockClear();
+
+      let now = 1000;
+      const cam = makeMockCamera();
+      let currentDets: ObstacleDetection[] = [];
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => currentDets,
+      };
+      const speakCue = jest.fn();
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({ transcript, lang: 'en-IN', speakCue });
+      speakCue.mockClear();
+
+      const scenarios: ObstacleDetection[][] = [
+        // 1. Chair left, close
+        [
+          makeObstacleDet({
+            classId: 2,
+            label: 'chair',
+            friendlyName: 'chair',
+            group: 'hazard',
+            box: { x1: 10, y1: 180, x2: 190, y2: 430 },
+            direction: 'left',
+            distance: 'close',
+            heightRatio: 0.52,
+          }),
+        ],
+        // 2. Person ahead, very close
+        [
+          makeObstacleDet({
+            classId: 0,
+            label: 'person',
+            friendlyName: 'person',
+            group: 'hazard',
+            box: { x1: 220, y1: 160, x2: 420, y2: 460 },
+            direction: 'ahead',
+            distance: 'very close',
+            heightRatio: 0.65,
+          }),
+        ],
+        // 3. Wide table, close (covers all 3 lanes)
+        [
+          makeObstacleDet({
+            classId: 11,
+            label: 'desk',
+            friendlyName: 'table',
+            group: 'hazard',
+            box: { x1: 20, y1: 160, x2: 620, y2: 400 },
+            direction: 'ahead',
+            distance: 'close',
+            heightRatio: 0.5,
+          }),
+        ],
+        // 4. Bucket far (ahead)
+        [
+          makeObstacleDet({
+            classId: 44,
+            label: 'barrel',
+            friendlyName: 'bucket',
+            group: 'hazard',
+            box: { x1: 250, y1: 250, x2: 390, y2: 340 },
+            direction: 'ahead',
+            distance: 'far',
+            heightRatio: 0.18,
+          }),
+        ],
+        // 5. Empty frames (3 consecutive clear frames)
+        [],
+      ];
+
+      for (const dets of scenarios) {
+        currentDets = dets;
+        for (let i = 0; i < 3; i++) {
+          now += 250;
+          await cam.emitFrame();
+        }
+        // Advance past 3s throttle before next scenario while keeping fps >= 2
+        for (let i = 0; i < 12; i++) {
+          now += 250;
+          await cam.emitFrame();
+        }
+      }
+
+      return {
+        speechCalls: speakCue.mock.calls.map((c: unknown[]) => [c[0], c[1]]),
+        vibrationCalls: (Vibration.vibrate as jest.Mock).mock.calls.map((c: unknown[]) => c[0]),
+      };
+    }
+
+    test('identical sentences, priorities, and vibration patterns for Navigation and Detect', async () => {
+      const navResult = await runFrameSequence('nav_walk');
+      const detectResult = await runFrameSequence('detect objects');
+
+      expect(detectResult.speechCalls.length).toBeGreaterThanOrEqual(4);
+      expect(detectResult.speechCalls).toEqual(navResult.speechCalls);
+      expect(detectResult.vibrationCalls.length).toBeGreaterThanOrEqual(3);
+      expect(detectResult.vibrationCalls).toEqual(navResult.vibrationCalls);
+    });
+
+    test('everyday items (bottle) are spoken in Detect but filtered out in Navigation', async () => {
+      const bottle = makeObstacleDet({
+        classId: 5,
+        label: 'bottle',
+        friendlyName: 'bottle',
+        group: 'everyday',
+        box: { x1: 260, y1: 200, x2: 340, y2: 310 },
+        direction: 'ahead',
+        distance: 'close',
+        heightRatio: 0.23,
+      });
+
+      const runBottle = async (transcript: 'nav_walk' | 'detect objects') => {
+        let now = 1000;
+        const cam = makeMockCamera();
+        const detector: ObstacleDetector = {
+          isLoaded: () => true,
+          load: async () => {},
+          detect: async () => [bottle],
+        };
+        const speakCue = jest.fn();
+        const mod = createObstacleModule({
+          camera: cam as unknown as CameraService,
+          detector,
+          now: () => now,
+        });
+        await mod.handle({ transcript, lang: 'en-IN', speakCue });
+        speakCue.mockClear();
+        await cam.emitFrame(); now += 250;
+        await cam.emitFrame(); now += 250;
+        await cam.emitFrame();
+        return speakCue.mock.calls;
+      };
+
+      const navCalls = await runBottle('nav_walk');
+      const detectCalls = await runBottle('detect objects');
+      expect(navCalls.some((c: unknown[]) => String(c[0]).includes('Bottle'))).toBe(false);
+      expect(detectCalls).toContainEqual([
+        'Bottle ahead, close',
+        'NORMAL',
+        expect.any(Object),
+      ]);
+    });
+
+    test('respects Vibration setting OFF in both Navigation and Detect', async () => {
+      const { setVibrationSetting } = require('../src/core/AppSettings');
+      const { Vibration } = require('react-native');
+      setVibrationSetting(false);
+      (Vibration.vibrate as jest.Mock).mockClear();
+
+      try {
+        const navRes = await runFrameSequence('nav_walk');
+        const detectRes = await runFrameSequence('detect objects');
+        expect(navRes.vibrationCalls).toEqual([]);
+        expect(detectRes.vibrationCalls).toEqual([]);
+      } finally {
+        setVibrationSetting(true);
+      }
+    });
+  });
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // C13 — Stability, Direction, All-Blocked, Large Everyday, Queue, Auto-Stop
+  // ═════════════════════════════════════════════════════════════════════════
+
+  describe('C13 — stable non-contradictory guidance & replay tests', () => {
+    test('J7 replay 1: wide bed (>55% width) stays ahead, vibration matches sentence, max 1 per 2.5s', async () => {
+      const { Vibration } = require('react-native');
+      (Vibration.vibrate as jest.Mock).mockClear();
+
+      // Verify getDirection directly for >55% width box near right edge (both 640 and 720 frameWidth)
+      expect(getDirection({ x1: 250, y1: 180, x2: 630, y2: 420 }, 640)).toBe('ahead');
+      expect(getDirection({ x1: 290, y1: 400, x2: 710, y2: 1000 }, 720)).toBe('ahead');
+
+      let now = 1000;
+      const cam = makeMockCamera();
+      let toggle = false;
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => {
+          toggle = !toggle;
+          // Simulate bed box jittering near right boundary (>55% of 720px width)
+          const box = toggle
+            ? { x1: 290, y1: 400, x2: 705, y2: 1000 }
+            : { x1: 300, y1: 400, x2: 715, y2: 1000 };
+          return [
+            makeObstacleDet({
+              classId: 49,
+              label: 'bed',
+              friendlyName: 'bed',
+              group: 'hazard',
+              box,
+              direction: getDirection(box, 720),
+              distance: 'close',
+              heightRatio: 0.47,
+            }),
+          ];
+        },
+      };
+      const speakTimes: number[] = [];
+      const spoken: string[] = [];
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({
+        transcript: 'detect objects',
+        lang: 'en-IN',
+        speakCue: (text) => {
+          if (text !== 'Scanning for obstacles.') {
+            speakTimes.push(now);
+            spoken.push(text);
+          }
+        },
+      });
+
+      // Run 20 frames over 5 seconds (250ms each)
+      for (let i = 0; i < 20; i++) {
+        now += 250;
+        await cam.emitFrame();
+      }
+
+      expect(spoken.length).toBeGreaterThanOrEqual(1);
+      for (const s of spoken) {
+        expect(s).toContain('Bed ahead');
+        expect(s).not.toContain('on your right');
+      }
+      // At most 1 sentence per 2.5s (actually 6s dedupe keeps it to 1 in 5s)
+      for (let i = 1; i < speakTimes.length; i++) {
+        expect(speakTimes[i] - speakTimes[i - 1]).toBeGreaterThanOrEqual(2500);
+      }
+      // Vibration must NEVER be right ([0, 60, 70, 60]) for "Bed ahead"
+      const vibCalls = (Vibration.vibrate as jest.Mock).mock.calls.map((c: unknown[]) => c[0]);
+      expect(vibCalls).not.toContainEqual([0, 60, 70, 60]);
+    });
+
+    test('J7 replay 2: chair + bucket flipping does not emit opposite advice within 6s or >1 per 2.5s', async () => {
+      let now = 1000;
+      const cam = makeMockCamera();
+      let frame = 0;
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => {
+          frame += 1;
+          // Alternate which side has slightly higher blockage score every frame
+          const leftBig = frame % 2 === 1;
+          return [
+            makeObstacleDet({
+              classId: 2,
+              label: 'chair',
+              friendlyName: 'chair',
+              group: 'hazard',
+              box: leftBig
+                ? { x1: 10, y1: 180, x2: 190, y2: 430 }
+                : { x1: 10, y1: 220, x2: 140, y2: 380 },
+              direction: 'left',
+              distance: 'close',
+              heightRatio: leftBig ? 0.52 : 0.33,
+            }),
+            makeObstacleDet({
+              classId: 44,
+              label: 'barrel',
+              friendlyName: 'bucket',
+              group: 'hazard',
+              box: leftBig
+                ? { x1: 500, y1: 220, x2: 630, y2: 380 }
+                : { x1: 450, y1: 180, x2: 630, y2: 430 },
+              direction: 'right',
+              distance: 'close',
+              heightRatio: leftBig ? 0.33 : 0.52,
+            }),
+          ];
+        },
+      };
+      const events: Array<{ t: number; text: string }> = [];
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({
+        transcript: 'detect objects',
+        lang: 'en-IN',
+        speakCue: (text) => {
+          if (text !== 'Scanning for obstacles.') events.push({ t: now, text });
+        },
+      });
+
+      // 24 frames over 6s
+      for (let i = 0; i < 24; i++) {
+        now += 250;
+        await cam.emitFrame();
+      }
+
+      // Assert no opposite advice ("Move left" vs "Move right") within 6s
+      const moveDirs = events
+        .map((e) => {
+          const m = e.text.match(/Move (left|right) slowly/);
+          return m ? { t: e.t, dir: m[1] } : null;
+        })
+        .filter((x): x is { t: number; dir: string } => x !== null);
+      for (let i = 1; i < moveDirs.length; i++) {
+        if (moveDirs[i].dir !== moveDirs[i - 1].dir) {
+          expect(moveDirs[i].t - moveDirs[i - 1].t).toBeGreaterThanOrEqual(6000);
+        }
+      }
+      // Assert at most 1 normal sentence per 2.5s
+      for (let i = 1; i < events.length; i++) {
+        expect(events[i].t - events[i - 1].t).toBeGreaterThanOrEqual(2500);
+      }
+    });
+
+    test('J7 replay 3 & 4: full-width table says No clear way, full-frame laptop blocks clear-ahead', async () => {
+      let now = 1000;
+      const cam = makeMockCamera();
+      let mode: 'table' | 'laptop' = 'table';
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => {
+          if (mode === 'table') {
+            return [
+              makeObstacleDet({
+                classId: 30,
+                label: 'dining table',
+                friendlyName: 'table',
+                group: 'hazard',
+                box: { x1: 0, y1: 450, x2: 720, y2: 1150 },
+                direction: 'ahead',
+                distance: 'close',
+                heightRatio: 0.55,
+              }),
+            ];
+          }
+          return [
+            makeObstacleDet({
+              classId: 74,
+              label: 'laptop',
+              friendlyName: 'laptop',
+              group: 'everyday',
+              box: { x1: 40, y1: 100, x2: 680, y2: 1100 },
+              direction: 'ahead',
+              distance: 'very close',
+              heightRatio: 0.78,
+            }),
+          ];
+        },
+      };
+      const spoken: string[] = [];
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        now: () => now,
+      });
+      await mod.handle({
+        transcript: 'detect objects',
+        lang: 'en-IN',
+        speakCue: (text) => {
+          if (text !== 'Scanning for obstacles.') spoken.push(text);
+        },
+      });
+
+      // Full-width table (3 frames)
+      for (let i = 0; i < 3; i++) {
+        now += 250;
+        await cam.emitFrame();
+      }
+      expect(spoken).toContain('Table ahead, close. Stop. No clear way.');
+      expect(spoken.some((s) => s.includes('looks clearer'))).toBe(false);
+
+      // Switch to full-frame laptop over 3+ seconds
+      spoken.length = 0;
+      mode = 'laptop';
+      for (let i = 0; i < 14; i++) {
+        now += 250;
+        await cam.emitFrame();
+      }
+      expect(spoken).not.toContain('Path looks clear ahead.');
+      expect(spoken).toContain('Large object ahead, close.');
+    });
+
+    test('J5: SpeechArbiter guidance queue replaces old queued guidance (max 1), drops >1.5s, stop+speak only for CRITICAL', () => {
+      const { SpeechArbiter } = require('../src/core/SpeechArbiter');
+      const spoken: string[] = [];
+      const interrupted = jest.fn();
+      const arbiter = new SpeechArbiter({
+        onSpeak: (m: { text: string }) => spoken.push(m.text),
+        onInterrupt: interrupted,
+      });
+
+      // Start speaking HIGH guidance at t=1000
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'Chair on your left, close.', priority: 'HIGH', timestamp: 1000, expiresAt: 2500 },
+        1000
+      );
+      expect(spoken).toEqual(['Chair on your left, close.']);
+
+      // Normal HIGH guidance while speaking -> does NOT interrupt, queues (max 1)
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'First queued', priority: 'HIGH', timestamp: 1100, expiresAt: 2600 },
+        1100
+      );
+      expect(interrupted).not.toHaveBeenCalled();
+
+      // Second queued HIGH guidance REPLACES first queued guidance
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'Second queued', priority: 'HIGH', timestamp: 1200, expiresAt: 2700 },
+        1200
+      );
+      expect(arbiter.getQueue()).toHaveLength(1);
+      expect(arbiter.getQueue()[0].text).toBe('Second queued');
+
+      // If speech ends > 1.5s after timestamp (e.g. t=2800 > 2700), queued guidance is dropped
+      arbiter.onSpeechEnd(2800);
+      expect(spoken).toEqual(['Chair on your left, close.']);
+
+      // CRITICAL guidance DOES stop+speak immediately even while HIGH is speaking
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'Table ahead, close.', priority: 'HIGH', timestamp: 3000, expiresAt: 4500 },
+        3000
+      );
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'Person ahead, very close. Stop.', priority: 'CRITICAL', timestamp: 3100, expiresAt: 4600 },
+        3100
+      );
+      expect(interrupted).toHaveBeenCalledTimes(1);
+      expect(spoken[spoken.length - 1]).toBe('Person ahead, very close. Stop.');
+    });
+
+    test('J6: Navigation (nav_walk) has no 5-minute auto-stop', async () => {
+      const cam = makeMockCamera();
+      const detector: ObstacleDetector = {
+        isLoaded: () => true,
+        load: async () => {},
+        detect: async () => [],
+      };
+      const speakCue = jest.fn();
+      const mod = createObstacleModule({
+        camera: cam as unknown as CameraService,
+        detector,
+        autoStopMs: 300000,
+      });
+
+      await mod.handle({ transcript: 'nav_walk', lang: 'en-IN', speakCue });
+      jest.advanceTimersByTime(360000); // 6 minutes
+      expect(cam.stopFrameStream).not.toHaveBeenCalled();
+      expect(speakCue).not.toHaveBeenCalled();
+    });
   });
 });

@@ -1,7 +1,7 @@
 import React from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { StyleSheet, Text, TouchableOpacity, Vibration, View } from 'react-native';
 import { VoiceState } from '../core/VoiceController';
-import { theme } from './theme';
+import { palette } from './colors';
 
 interface MicButtonProps {
   voiceState: VoiceState;
@@ -46,7 +46,10 @@ export const MicButton: React.FC<MicButtonProps> = ({
           isProcessing && styles.buttonProcessing,
           voiceState === 'IDLE' && styles.buttonIdle,
         ]}
-        onPress={onPress}
+        onPress={() => {
+          Vibration.vibrate(35);
+          onPress();
+        }}
         accessible={true}
         accessibilityRole="button"
         accessibilityLabel={ACCESSIBILITY_LABELS[voiceState]}
@@ -84,45 +87,50 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   button: {
-    width: 220,
-    height: 220,
-    borderRadius: 110,
+    width: 176,
+    height: 176,
+    borderRadius: 88,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 4,
+    shadowColor: palette.gold,
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.45,
+    shadowRadius: 16,
+    elevation: 10,
   },
   buttonIdle: {
-    backgroundColor: '#1E1E1E',
-    borderColor: theme.colors.primary,
+    backgroundColor: palette.card,
+    borderColor: palette.gold,
   },
   buttonListening: {
-    backgroundColor: theme.colors.primary,
-    borderColor: '#FFFFFF',
+    backgroundColor: palette.gold,
+    borderColor: palette.text,
   },
   buttonProcessing: {
-    backgroundColor: '#0A2540',
-    borderColor: '#0A84FF',
+    backgroundColor: palette.card,
+    borderColor: palette.success,
   },
   buttonSpeaking: {
-    backgroundColor: '#2C1E00',
-    borderColor: '#FF9F0A',
+    backgroundColor: palette.card,
+    borderColor: palette.gold,
   },
   micIcon: {
-    fontSize: 56,
-    marginBottom: 8,
+    fontSize: 44,
+    marginBottom: 6,
   },
   buttonText: {
     fontSize: 20,
-    fontWeight: '700',
-    color: theme.colors.textPrimary,
+    fontWeight: '800',
+    color: palette.text,
   },
   buttonTextDark: {
-    color: '#000000',
+    color: palette.background,
   },
   stateText: {
-    marginTop: 20,
-    fontSize: 18,
-    fontWeight: '600',
-    color: theme.colors.primary,
+    marginTop: 10,
+    fontSize: 16,
+    fontWeight: '700',
+    color: palette.gold,
   },
 });

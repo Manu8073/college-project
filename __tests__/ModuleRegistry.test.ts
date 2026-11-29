@@ -6,11 +6,57 @@ jest.mock('../src/core/CameraService', () => ({
   },
 }));
 
+jest.mock('react-native-geolocation-service', () => ({
+  __esModule: true,
+  default: {
+    getCurrentPosition: jest.fn(),
+    watchPosition: jest.fn(),
+    clearWatch: jest.fn(),
+  },
+}));
+
+jest.mock('@react-native-community/netinfo', () => ({
+  __esModule: true,
+  default: {
+    fetch: jest.fn(async () => ({ isConnected: true, isInternetReachable: true })),
+  },
+}));
+
+jest.mock('@dr.pogodin/react-native-fs', () => ({
+  __esModule: true,
+  default: {
+    DocumentDirectoryPath: '/tmp',
+    exists: jest.fn(async () => false),
+    mkdir: jest.fn(async () => {}),
+    readFile: jest.fn(async () => ''),
+    writeFile: jest.fn(async () => {}),
+  },
+}));
+
+jest.mock('@maplibre/maplibre-react-native', () => ({
+  __esModule: true,
+  OfflineManager: {
+    getPacks: jest.fn(async () => []),
+    createPack: jest.fn(async () => {}),
+  },
+}));
+
+jest.mock('react-native', () => ({
+  NativeModules: {},
+  PermissionsAndroid: {
+    PERMISSIONS: {},
+    RESULTS: { GRANTED: 'granted' },
+    requestMultiple: jest.fn(async () => ({})),
+    check: jest.fn(async () => true),
+  },
+  Platform: { OS: 'android', Version: 33 },
+}));
+
 import { ModuleRegistry } from '../src/core/ModuleRegistry';
 import { ObstacleModule } from '../src/modules/obstacle';
 import { TextModule } from '../src/modules/text';
 import { CurrencyModule } from '../src/modules/currency';
-import { NavigationModule } from '../src/modules/navigation';
+import { NavigationModule } from '../src/modules/NavigationModule';
 import { SceneModule } from '../src/modules/scene';
 import { EchoModule } from '../src/modules/echo';
 

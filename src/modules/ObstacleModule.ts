@@ -7,7 +7,12 @@ import {
   TfliteModelLike,
   cameraService,
 } from '../core/CameraService';
-import { FeatureContext, FeatureModule, SpeechMessage } from '../core/FeatureModule';
+import {
+  FeatureContext,
+  FeatureModule,
+  ModulePauseToken,
+  SpeechMessage,
+} from '../core/FeatureModule';
 import {
   ALERT_TTS_RATE,
   AUTO_EVERYDAY_CLASS_IDS,
@@ -16,15 +21,14 @@ import {
   EVERYDAY_OUT_OF_VIEW_MS,
   FIND_CONFIDENT_THRESHOLD,
   FIND_MODE_TIMEOUT_MS,
-  LARGE_SURFACE_CLASS_IDS,
-  LARGE_SURFACE_SUPPRESS_MS,
+  GUIDANCE_STALE_DROP_MS,
   OBSTACLE_ALERT_COOLDOWN_MS,
   OBSTACLE_AUTO_STOP_MS,
+  OBSTACLE_AUTO_STOP_WARN_LEAD_MS,
   OBSTACLE_CLASS_NAMES,
   OBSTACLE_DEBUG_SAVE_FRAMES,
   OBSTACLE_MODEL_INPUT_SIZE,
   OBSTACLE_NMS_IOU_THRESHOLD,
-  PRIORITY_HAZARD_CLASS_IDS,
   SAME_ALERT_SUPPRESS_MS,
 } from './obstacle/obstacleConstants';
 import { encodeRgbToPng } from './obstacle/pngDebug';
@@ -41,8 +45,33 @@ import {
   isWhatOnSurfaceQuery,
   nhwcToNchwFloat32,
   parseFindQuery,
-  pickPriorityObstacle,
 } from './obstacle/obstacleUtils';
+import { LaneGuidanceResult, LaneGuidanceTracker } from './obstacle/laneGuidance';
+import { GuidanceSpeaker } from './obstacle/GuidanceSpeaker';
+import { vibrateForGuidance } from './obstacle/obstacleVibration';
+
+export interface ObstacleOverlayState {
+  detections: ObstacleDetection[];
+  frameWidth: number;
+  frameHeight: number;
+  laneResult: LaneGuidanceResult | null;
+}
+
+type OverlayListener = (state: ObstacleOverlayState | null) => void;
+const overlayListeners = new Set<OverlayListener>();
+
+export function subscribeObstacleOverlay(listener: OverlayListener): () => void {
+  overlayListeners.add(listener);
+  return () => {
+    overlayListeners.delete(listener);
+  };
+}
+
+function notifyObstacleOverlay(state: ObstacleOverlayState | null): void {
+  for (const l of overlayListeners) {
+    l(state);
+  }
+}
 
 export class ObstacleModelLoadError extends Error {
   constructor(message: string = 'Obstacle detector model is not available') {
@@ -195,6 +224,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
   const nowFn = options.now ?? (() => Date.now());
 
   let autoStopTimer: NodeJS.Timeout | null = null;
+  let autoStopWarnTimer: NodeJS.Timeout | null = null;
   let scanning = false;
 
   // Hazard tracking
@@ -233,6 +263,15 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
   // "find <object>" mode
   let findTarget: ParsedFindQuery | null = null;
   let bestLowConfMatch: ObstacleDetection | null = null;
+  let findTimerDeadlineAt = 0;
+  let findPausedRemainingMs = 0;
+  let activeSpeakCue: FeatureContext['speakCue'] | undefined;
+
+  // Walking lane guidance ("which way is clear") & navigation walking mode ("nav_walk")
+  let walkingGuidanceMode = false;
+  let navWalkMode = false;
+  const laneTracker = new LaneGuidanceTracker();
+  const guidanceSpeaker = new GuidanceSpeaker();
 
   const tracker = new ObstacleTracker();
 
@@ -247,6 +286,70 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
     }
   };
 
+  /**
+   * Shared guidance + vibration step used by both Navigation (nav_walk) and Detect.
+   */
+  const speakUnifiedGuidance = (
+    confirmed: ObstacleDetection[],
+    frameWidth: number,
+    frameHeight: number,
+    fps: number,
+    t0: number,
+    t1: number,
+    speakCue?: FeatureContext['speakCue']
+  ): { spoke: boolean; hasHazard: boolean } => {
+    const guide = guidanceSpeaker.evaluate(confirmed, frameWidth, frameHeight, fps, t1);
+    if (!guide.sentence) {
+      return { spoke: false, hasHazard: false };
+    }
+    const lagMs = Math.max(0, Math.round(nowFn() - t0));
+    if (lagMs > GUIDANCE_STALE_DROP_MS) {
+      logObs(`DROPPED_STALE lag_ms=${lagMs} sentence="${guide.sentence}"`);
+      return { spoke: false, hasHazard: false };
+    }
+    guide.commit(t1);
+    console.log(
+      `[WALK] sentence="${guide.sentence}" lanes=${guide.scores.left.toFixed(2)}/${guide.scores.centre.toFixed(2)}/${guide.scores.right.toFixed(2)} lag_ms=${lagMs}`
+    );
+    logObs(`ALERT group=guidance "${guide.sentence}"`);
+    vibrateForGuidance(guide);
+    const pri = guide.isStop || guide.primaryDistance === 'very close' ? 'CRITICAL' : 'HIGH';
+    const subPriority = guide.isStop ? 4 : guide.hasPersonOrAnimal ? 3 : 2;
+    speakCue?.(guide.sentence, pri, {
+      subPriority,
+      rate: ALERT_TTS_RATE,
+      id: '__guidance__',
+      maxAgeMs: GUIDANCE_STALE_DROP_MS,
+    });
+    return { spoke: true, hasHazard: guide.primaryDistance !== null || guide.isStop };
+  };
+
+  const clearAutoStopTimers = () => {
+    if (autoStopTimer) {
+      clearTimeout(autoStopTimer);
+      autoStopTimer = null;
+    }
+    if (autoStopWarnTimer) {
+      clearTimeout(autoStopWarnTimer);
+      autoStopWarnTimer = null;
+    }
+  };
+
+  const scheduleDetectAutoStop = (speakCue?: FeatureContext['speakCue']) => {
+    clearAutoStopTimers();
+    const warnMs =
+      autoStopMs > OBSTACLE_AUTO_STOP_WARN_LEAD_MS
+        ? autoStopMs - OBSTACLE_AUTO_STOP_WARN_LEAD_MS
+        : Math.floor(autoStopMs * 0.9);
+    autoStopWarnTimer = setTimeout(() => {
+      if (!scanning || navWalkMode || findTarget) return;
+      speakCue?.('Scan will stop in 30 seconds. Say continue to keep going.', 'HIGH');
+    }, warnMs);
+    autoStopTimer = setTimeout(() => {
+      stopScan('auto_5m', speakCue);
+    }, autoStopMs);
+  };
+
   const stopScan = (
     reason?: string,
     speakCue?: FeatureContext['speakCue']
@@ -255,10 +358,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
       clearTimeout(whatAroundTimer);
       whatAroundTimer = null;
     }
-    if (autoStopTimer) {
-      clearTimeout(autoStopTimer);
-      autoStopTimer = null;
-    }
+    clearAutoStopTimers();
     if (!scanning) return;
     scanning = false;
     pathClearPending = false;
@@ -267,20 +367,75 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
     whatAroundSeen.clear();
     findTarget = null;
     bestLowConfMatch = null;
+    walkingGuidanceMode = false;
+    laneTracker.reset();
+    notifyObstacleOverlay(null);
     cam.setDebugLogger?.(null);
     cam.stopFrameStream();
     if (reason) {
       logObs(`SCAN_STOP reason=${reason}`);
     }
-    if (reason === 'auto_60s') {
-      speakCue?.('Obstacle scan stopped after 60 seconds.');
+    if (reason === 'auto_5m' || reason === 'auto_60s') {
+      speakCue?.('Obstacle scan stopped after 5 minutes.');
     }
   };
 
   return {
     id: 'obstacle',
     intents: ['detect_objects', 'obstacle', 'watch out', 'ahead', 'path clear'],
+    pause(): ModulePauseToken | null {
+      if (!scanning) return null;
+      if (findTarget && autoStopTimer) {
+        clearTimeout(autoStopTimer);
+        autoStopTimer = null;
+        findPausedRemainingMs = Math.max(1000, findTimerDeadlineAt - Date.now());
+      }
+      return {
+        moduleId: 'obstacle',
+        pausedAt: Date.now(),
+        position: findTarget ? `find:${findTarget.targetName}` : 'scanning',
+        data: {
+          findTarget: findTarget?.targetName ?? null,
+          remainingMs: findPausedRemainingMs,
+        },
+      };
+    },
+    resume(token: ModulePauseToken): void {
+      if (!scanning) return;
+      const data = token.data as { findTarget?: string | null; remainingMs?: number } | undefined;
+      if (findTarget && data?.remainingMs && !autoStopTimer) {
+        const activeTarget = findTarget;
+        const rem = Math.max(1000, data.remainingMs);
+        findTimerDeadlineAt = Date.now() + rem;
+        autoStopTimer = setTimeout(() => {
+          const lowMatch = bestLowConfMatch;
+          stopScan('find_timeout');
+          if (lowMatch) {
+            activeSpeakCue?.(
+              `I think I see ${activeTarget.targetName} ${lowMatch.direction}`,
+              'HIGH',
+              { rate: ALERT_TTS_RATE }
+            );
+          } else {
+            activeSpeakCue?.(
+              `I couldn't find ${activeTarget.targetName}, try moving the camera.`,
+              'HIGH'
+            );
+          }
+        }, rem);
+      }
+    },
     async handle(ctx: FeatureContext): Promise<SpeechMessage[]> {
+      if (
+        scanning &&
+        !navWalkMode &&
+        !findTarget &&
+        /^\s*(continue|keep going)\s*$/i.test(ctx.transcript)
+      ) {
+        scheduleDetectAutoStop(ctx.speakCue);
+        logObs('SCAN_CONTINUE timer_restarted');
+        return [{ text: 'Continuing obstacle scan.', priority: 'HIGH', lang: ctx.lang }];
+      }
       try {
         logObs(`SCAN_START transcript="${ctx.transcript}"`);
 
@@ -349,16 +504,25 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
         whatAroundSeen.clear();
         findTarget = parsedFind;
         bestLowConfMatch = null;
+        navWalkMode = ctx.transcript.trim().toLowerCase() === 'nav_walk';
+        walkingGuidanceMode =
+          !navWalkMode && /\b(which way is clear|walking guidance)\b/i.test(ctx.transcript);
+        laneTracker.reset();
+        guidanceSpeaker.reset();
 
-        // Speak "Scanning" before camera starts
-        const startCue = findTarget
-          ? `Looking for ${findTarget.targetName}.`
-          : 'Scanning for obstacles.';
-        ctx.speakCue?.(startCue, 'HIGH');
+        // Speak "Scanning" before camera starts (skip in navWalkMode so route instruction speaks cleanly)
+        if (!navWalkMode) {
+          const startCue = findTarget
+            ? `Looking for ${findTarget.targetName}.`
+            : 'Scanning for obstacles.';
+          ctx.speakCue?.(startCue, 'HIGH');
+        }
 
         if (findTarget) {
           const activeTarget = findTarget;
+          activeSpeakCue = ctx.speakCue;
           const findTimeoutMs = Math.min(autoStopMs, FIND_MODE_TIMEOUT_MS);
+          findTimerDeadlineAt = Date.now() + findTimeoutMs;
           autoStopTimer = setTimeout(() => {
             const lowMatch = bestLowConfMatch;
             stopScan('find_timeout');
@@ -375,10 +539,8 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
               );
             }
           }, findTimeoutMs);
-        } else {
-          autoStopTimer = setTimeout(() => {
-            stopScan('auto_60s', ctx.speakCue);
-          }, autoStopMs);
+        } else if (!navWalkMode) {
+          scheduleDetectAutoStop(ctx.speakCue);
         }
 
         if (whatAroundMode) {
@@ -463,6 +625,44 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
             // Push raw detections into tracker; get temporally-confirmed list
             tracker.pushFrame(rawDetections);
             const confirmed = tracker.getConfirmed(rawDetections);
+
+            const laneResult = laneTracker.evaluate(
+              confirmed,
+              payload.frameWidth,
+              payload.frameHeight,
+              fps,
+              t1
+            );
+            notifyObstacleOverlay({
+              detections: confirmed,
+              frameWidth: payload.frameWidth,
+              frameHeight: payload.frameHeight,
+              laneResult,
+            });
+
+            if (navWalkMode) {
+              speakUnifiedGuidance(
+                confirmed,
+                payload.frameWidth,
+                payload.frameHeight,
+                fps,
+                t0,
+                t1,
+                ctx.speakCue
+              );
+              return;
+            }
+
+            if (walkingGuidanceMode && laneResult.guidance) {
+              console.log(
+                `[WALK] left=${laneResult.scores.left.toFixed(2)} centre=${laneResult.scores.centre.toFixed(2)} right=${laneResult.scores.right.toFixed(2)} fps=${fps.toFixed(1)} guidance="${laneResult.guidance}"`
+              );
+              ctx.speakCue?.(
+                laneResult.guidance,
+                laneResult.isStop ? 'CRITICAL' : 'HIGH',
+                { subPriority: 1, rate: ALERT_TTS_RATE }
+              );
+            }
 
             // ── Heartbeat log every 2s (DEV only) ────────────────────────────
             if (
@@ -554,54 +754,28 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
             pathClearPending = false;
 
             // ── Split hazard vs allowed everyday items ───────────────────────
-            const hazards = confirmed.filter((d) => d.group === 'hazard');
             const everydayItems = confirmed.filter(
               (d) => d.group === 'everyday' && AUTO_EVERYDAY_CLASS_IDS.has(d.classId)
             );
 
-            // ── Hazard priority (HIGH, interrupts everyday) ───────────────────
-            const topHazard = pickPriorityObstacle(hazards);
-            if (topHazard) {
-              const suppressKey = `${topHazard.friendlyName}:${topHazard.direction}:${topHazard.distance}`;
-              const lastSpokenAt = recentAlerts.get(suppressKey) ?? 0;
-              const notRecentlySpoken =
-                lastSpokenAt === 0 || t1 - lastSpokenAt >= SAME_ALERT_SUPPRESS_MS;
-              const cooldownExpired =
-                lastHazardAlertAt === 0 || t1 - lastHazardAlertAt >= alertCooldownMs;
-
-              // Large surfaces (table, desk, bed, couch): max once per 10s unless distance changed
-              let largeSurfaceOk = true;
-              const surfaceKey = `${topHazard.friendlyName}:${topHazard.direction}`;
-              if (LARGE_SURFACE_CLASS_IDS.has(topHazard.classId)) {
-                const prevSurface = largeSurfaceState.get(surfaceKey);
-                if (
-                  prevSurface &&
-                  prevSurface.distance === topHazard.distance &&
-                  t1 - prevSurface.lastAlertAt < LARGE_SURFACE_SUPPRESS_MS
-                ) {
-                  largeSurfaceOk = false;
-                }
-              }
-
-              if (notRecentlySpoken && cooldownExpired && largeSurfaceOk) {
-                const msg = formatObstacleAlert(topHazard);
-                lastHazardAlertAt = t1;
-                recentAlerts.set(suppressKey, t1);
-                if (LARGE_SURFACE_CLASS_IDS.has(topHazard.classId)) {
-                  largeSurfaceState.set(surfaceKey, {
-                    distance: topHazard.distance,
-                    lastAlertAt: t1,
-                  });
-                }
-                const subPriority = PRIORITY_HAZARD_CLASS_IDS.has(topHazard.classId) ? 1 : 0;
-                logObs(`ALERT hazard "${msg}"`);
-                ctx.speakCue?.(msg, 'HIGH', { subPriority, rate: ALERT_TTS_RATE });
-                return; // hazard spoke — skip everyday this frame
-              }
+            // ── C11/C12: Structured walking/lane guidance from shared engine ──
+            const guidanceResult = speakUnifiedGuidance(
+              confirmed,
+              payload.frameWidth,
+              payload.frameHeight,
+              fps,
+              t0,
+              t1,
+              ctx.speakCue
+            );
+            if (guidanceResult.spoke && guidanceResult.hasHazard) {
+              lastHazardAlertAt = t1;
+              return; // hazard guidance spoke — skip everyday this frame
             }
 
             // ── Everyday items (NORMAL, never interrupts, max 1 per 2s) ───────
             // Update lastSeenAt for all visible everyday items first
+            const everydayLagMs = Math.max(0, Math.round(nowFn() - t0));
             for (const det of everydayItems) {
               const key = `${det.friendlyName}:${det.direction}`;
               const prev = everydayState.get(key);
@@ -620,7 +794,13 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                 lastEverydayAnnounceAt === 0 ||
                 t1 - lastEverydayAnnounceAt >= EVERYDAY_ANNOUNCE_INTERVAL_MS;
 
-              if (shouldAnnounce && notRecentlySpoken && !hazardActive && intervalOk) {
+              if (
+                shouldAnnounce &&
+                notRecentlySpoken &&
+                !hazardActive &&
+                intervalOk &&
+                everydayLagMs <= 3000
+              ) {
                 everydayState.set(key, { distance: det.distance, lastSeenAt: t1 });
                 recentAlerts.set(suppressKey, t1);
                 lastEverydayAnnounceAt = t1;

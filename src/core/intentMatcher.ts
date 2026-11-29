@@ -10,7 +10,9 @@ export type IntentName =
   | 'repeat'
   | 'help'
   | 'where_am_i'
-  | 'time_left';
+  | 'time_left'
+  | 'sos'
+  | 'settings';
 
 export interface IntentCandidate {
   intent: IntentName;
@@ -35,6 +37,8 @@ export const INTENT_LABELS: Record<IntentName, string> = {
   help: 'help',
   where_am_i: 'know where you are',
   time_left: 'check time left',
+  sos: 'emergency alert',
+  settings: 'settings',
 };
 
 interface PhraseEntry {
@@ -101,9 +105,21 @@ const REGEX_RULES: Array<{
     ],
   },
   {
+    intent: 'sos',
+    patterns: [
+      /\b(emergency|help me|set emergency contact)\b/i,
+    ],
+  },
+  {
+    intent: 'settings',
+    patterns: [
+      /\b(open settings|close settings|what are my settings|speak slower|speak faster|speak louder|speak softer|stop vibration|start vibration|turn off hey netra|turn on hey netra|hey netra off|hey netra on|settings)\b/i,
+    ],
+  },
+  {
     intent: 'read_text',
     patterns: [
-      /\b(read|read text|read this|read it|what does (it|this|the sign) say|scan text|ocr)\b/i,
+      /\b(read|read text|read this|read it|read again|read slower|read faster|stop reading|what does (it|this|the sign) say|scan text|ocr)\b/i,
       /\b(padho|padh ke|likha hai|kya likha|padh do|text padho)\b/i,
       /\b(odu|odi|odri|en baredide|barediddu|idanna odi|patra odi)\b/i,
       /(पढ़ो|पढ़कर|क्या लिखा है|टेक्स्ट पढ़ो|लिखा हुआ पढ़ो|पढ़ दो)/,
@@ -123,8 +139,8 @@ const REGEX_RULES: Array<{
   {
     intent: 'detect_objects',
     patterns: [
-      /\b(detect objects?|obstacle|obstacles|what is ahead|path clear|anything in front|watch out|find object)\b/i,
-      /\b(find|look for|search for|where is|is there)\s+(my\s+|a\s+|an\s+|the\s+)?[a-z]+/i,
+      /\b(detect objects?|obstacle|obstacles|what is ahead|path clear|anything in front|watch out|find object|which way is clear|walking guidance)\b/i,
+      /\b(detect|find|look for|search for|where is|is there)\s+(my\s+|a\s+|an\s+|the\s+)?[a-z]+/i,
       /\bwhat(?:'s|\s+is)\s+on\s+(?:the\s+|my\s+)?(?:table|desk|bed|couch)\b/i,
       /\b(aage kya hai|rasta saaf|koi rukawat|samne kya hai|object|cheez|vastu)\b/i,
       /\b(munde en ide|dari sari idya|tade|vastu|munde yenu ide|eduru en ide)\b/i,
@@ -155,7 +171,7 @@ const REGEX_RULES: Array<{
   {
     intent: 'navigate',
     patterns: [
-      /\b(navigate|directions?|take me to|route to|how to reach|go to|way to)\b/i,
+      /\b(navigate|directions?|take me to|route to|how to reach|go to|way to|hubli|hubballi)\b/i,
       /\b(rasta dikhao|raasta dikhao|ka rasta|ka raasta|le chalo|jaana hai|jana hai|pahuncha do|marg)\b/i,
       /\b(dari|daari|karedoyyi|hogbeku|hogona|marga|dari torisi)\b/i,
       /(रास्ता दिखाओ|रास्ता बताओ|नेविगेट|ले चलो|जाना है|मार्ग|पहुंचा दो)/,
@@ -310,7 +326,7 @@ const INTENT_PHRASES: PhraseEntry[] = [
 const fuse = new Fuse(INTENT_PHRASES, {
   keys: ['phrase'],
   includeScore: true,
-  threshold: 0.6,
+  threshold: 0.42,
   ignoreLocation: true,
   minMatchCharLength: 2,
 });
@@ -365,6 +381,15 @@ export function matchIntent(rawTranscript: string): IntentMatchResult {
         break;
       }
     }
+  }
+
+  const navHit = regexHits.find((h) => h.intent === 'navigate');
+  if (navHit) {
+    return {
+      intent: 'navigate',
+      confidence: 0.92,
+      params: navHit.params,
+    };
   }
 
   if (regexHits.length === 1) {

@@ -10,11 +10,12 @@ export class Watchdog {
     this.timeoutMs = timeoutMs;
   }
 
-  public kick(): void {
+  public kick(overrideTimeoutMs?: number): void {
     this.cancel();
+    const delay = overrideTimeoutMs ?? this.timeoutMs;
     this.timer = setTimeout(() => {
       this.onTimeout();
-    }, this.timeoutMs);
+    }, delay);
   }
 
   public cancel(): void {

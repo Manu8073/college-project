@@ -18,6 +18,7 @@ import {
   ObstacleGroup,
   PRIORITY_HAZARD_CLASS_IDS,
   UNSUPPORTED_FIND_CLOSEST,
+  WIDE_BOX_AHEAD_RATIO,
 } from './obstacleConstants';
 
 export type ObstacleDirection = 'left' | 'ahead' | 'right';
@@ -293,6 +294,8 @@ export function decodeYoloDetections(
 
 export function getDirection(box: BoundingBox, frameWidth: number): ObstacleDirection {
   if (frameWidth <= 0) return 'ahead';
+  const widthRatio = Math.max(0, box.x2 - box.x1) / frameWidth;
+  if (widthRatio > WIDE_BOX_AHEAD_RATIO) return 'ahead';
   const centerX = (box.x1 + box.x2) / 2;
   const ratio = centerX / frameWidth;
   if (ratio < DIRECTION_LEFT_MAX_RATIO) return 'left';
@@ -468,7 +471,7 @@ export interface ParsedFindQuery {
 export function parseFindQuery(transcript: string): ParsedFindQuery | null {
   const raw = transcript.toLowerCase().replace(/[^\w\s']/g, ' ').replace(/\s+/g, ' ').trim();
   const match = raw.match(
-    /^(?:can you\s+|please\s+)?(?:find|look for|search for|where is|is there)\s+(.+)$/i
+    /^(?:can you\s+|please\s+)?(?:find|look for|search for|where is|is there|detect)\s+(.+)$/i
   );
   if (!match) return null;
 
@@ -483,13 +486,18 @@ export function parseFindQuery(transcript: string): ParsedFindQuery | null {
     else if (locWord === 'bed') surfaceHint = 'bed';
     phrase = phrase.slice(0, locMatch.index).trim();
   } else {
-    // Strip any generic trailing location phrase like "in the room" / "here"
-    phrase = phrase.replace(/\s+(?:here|around|nearby|in the room|on the floor).*$/i, '').trim();
+    // Strip relative/generic location phrases ("in front of me", "on my left", "near me", "here", etc.)
+    phrase = phrase
+      .replace(
+        /\s+(?:in front of me|in front|ahead of me|ahead|near me|around me|beside me|next to me|on my left|on my right|to my left|to my right|on the left|on the right|here|around|nearby|in the room|on the floor).*$/i,
+        ''
+      )
+      .trim();
   }
 
   // Strip leading articles/possessives ("my", "a", "an", "the", "any")
   phrase = phrase.replace(/^(?:my|a|an|the|any|some)\s+/i, '').trim();
-  if (!phrase || phrase === 'object') return null;
+  if (!phrase || /^(?:objects?|obstacles?)$/i.test(phrase)) return null;
 
   const singular = phrase.endsWith('s') && !FIND_SPOKEN_TO_CLASS_IDS[phrase]
     ? phrase.slice(0, -1)
