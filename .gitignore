@@ -13,9 +13,11 @@ keystore.properties
 web-build/
 
 # Android
-android/
-android/app/build
-android/.gradle
+android/build/
+android/app/build/
+android/app/.cxx/
+android/.gradle/
+android/.kotlin/
 android/local.properties
 
 # Backend local
