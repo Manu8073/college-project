@@ -344,7 +344,7 @@ export class WakeWordService {
       }
       if (!this.initFailedSpoken) {
         this.initFailedSpoken = true;
-        this.deps.onInitFailSpeakOnce('Voice wake-up is not available. Tap the mic.');
+        this.deps.onInitFailSpeakOnce('Voice wake-up is not available right now.');
       }
       return false;
     }
@@ -456,6 +456,7 @@ export class WakeWordService {
   public async stopForCommandStt(): Promise<void> {
     this.clearRestartTimer();
     await this.engine.stop();
+    console.log(`[WAKE] PAUSED enabled=${getAppSettings().wakeWordEnabled}`);
   }
 
   /**
@@ -480,6 +481,7 @@ export class WakeWordService {
     this.clearStateTimer();
     this.clearPausedTimer();
     await this.restartAfterGap();
+    console.log('[WAKE] RESUMED');
   }
 
   public enterCommandListening(): void {

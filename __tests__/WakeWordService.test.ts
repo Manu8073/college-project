@@ -238,7 +238,7 @@ describe('WakeWordService initialization', () => {
     await flush();
     expect(result).toBe(false);
     expect(onState).toHaveBeenCalledWith('DISABLED');
-    expect(onFail).toHaveBeenCalledWith('Voice wake-up is not available. Tap the mic.');
+    expect(onFail).toHaveBeenCalledWith('Voice wake-up is not available right now.');
   });
 
   it('INIT_FAIL message is spoken only once across multiple failures', async () => {

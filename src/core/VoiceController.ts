@@ -9,7 +9,7 @@ import { ModuleRegistry } from './ModuleRegistry';
 import { Watchdog } from './watchdog';
 import { ModulePauseToken, setReadCursor, SpeechMessage } from './FeatureModule';
 import { cameraService } from './CameraService';
-import { playBeepAndHaptic } from '../ui/feedback';
+import { playBeepAndHaptic, playNavStartCue } from '../ui/feedback';
 import {
   VoskWakeEngine,
   WakeState,
@@ -17,7 +17,9 @@ import {
   WakeWordService,
 } from './WakeWordService';
 import { parseSettingsVoiceCommand, getAppSettings } from './AppSettings';
-import { matchIntent } from './intentMatcher';
+import { matchIntent, shouldRouteToAskAi } from './intentMatcher';
+import { getDateSpeech, getTimeSpeech } from '../modules/assistant/dateTime';
+import { handleAskAi, handleWeather, initAskAiModule } from '../modules/assistant/AskAiModule';
 
 export type VoiceState = 'IDLE' | 'LISTENING' | 'PROCESSING' | 'SPEAKING';
 
@@ -43,6 +45,13 @@ interface PausedTaskContext {
   totalChunks: number;
   moduleToken: ModulePauseToken | null;
   moduleId: string | null;
+}
+
+export interface PendingNavQuestion {
+  kind: 'confirm' | 'choice';
+  onAnswer: (transcript: string) => void;
+  onCancel?: () => void;
+  timeoutTimer: NodeJS.Timeout | null;
 }
 
 const MAX_LISTEN_MS = 6000;
@@ -138,6 +147,17 @@ export class VoiceController {
     | { fromWake?: boolean; maxMs?: number; wakeT0?: number }
     | undefined;
   private instantRetryTimer: NodeJS.Timeout | null = null;
+  private partialStableTimer: NodeJS.Timeout | null = null;
+  private lastTtsFinishSource: 'finish' | 'fallback' | 'error' | 'idle' = 'idle';
+  private lastTtsFinishAt = 0;
+  private suppressWakeRestart = false;
+  private wakeResumeTimer: NodeJS.Timeout | null = null;
+  private lastNavListenMeta: { elapsed: number; endReason: string } = {
+    elapsed: 0,
+    endReason: '',
+  };
+  private pendingNavQuestion: PendingNavQuestion | null = null;
+  private pendingListenWaiter: ((transcript: string) => void) | null = null;
 
   constructor(registry: ModuleRegistry, wakeEngine?: WakeWordEngine) {
     this.registry = registry;
@@ -188,6 +208,28 @@ export class VoiceController {
     this.bindTtsListeners();
     this.logEvent('INIT');
     void this.warmupTts();
+
+    // Wire AskAiModule with this VC's listen/speak helpers (no API key in app)
+    initAskAiModule({
+      getInstallId: async () => {
+        try {
+          // expo-application may not be available in all test environments
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const { Application } = require('expo-application') as any;
+          return String(Application?.applicationId ?? 'unknown');
+        } catch {
+          return 'unknown';
+        }
+      },
+      listenOnce: (maxMs: number) =>
+        this.listenOnce(maxMs, true, { suppressWakeRestart: true, cueMode: 'none' }),
+      speak: (text: string) =>
+        new Promise<void>((resolve) => {
+          this.speakDirect(text, 'HIGH');
+          // Resolve after a generous TTS estimate so consent flow doesn't race
+          setTimeout(resolve, text.length * 80 + 500);
+        }),
+    });
   }
 
   private async warmupTts(): Promise<void> {
@@ -310,7 +352,12 @@ export class VoiceController {
         this.failureSpokenThisTap = false;
         try {
           await this.beepAndWait();
-          await this.startListening();
+          const maxMs = this.pendingNavQuestion
+            ? this.pendingNavQuestion.kind === 'choice'
+              ? 10000
+              : 8000
+            : undefined;
+          await this.startListening(maxMs ? { maxMs } : undefined);
         } finally {
           this.isStartingListening = false;
         }
@@ -558,6 +605,7 @@ export class VoiceController {
       // Ignore abort errors when resetting
     }
     this.resolveActiveListen([]);
+    this.resolvePendingListenWaiter('');
     this.setState('IDLE');
   }
 
@@ -609,10 +657,134 @@ export class VoiceController {
     this.logEvent('STT_RECOVER step=nav_recreated');
   }
 
-  public async listenCandidates(timeoutMs: number = 10000): Promise<string[]> {
+  public hasPendingNavQuestion(): boolean {
+    return this.pendingNavQuestion !== null;
+  }
+
+  public setPendingNavQuestion(
+    kind: 'confirm' | 'choice',
+    onAnswer: (transcript: string) => void,
+    onCancel?: () => void
+  ): void {
+    if (this.pendingNavQuestion) {
+      this.clearPendingNavQuestion('replaced');
+    }
+    const timeoutTimer = setTimeout(() => {
+      this.clearPendingNavQuestion('timeout');
+    }, 20000);
+    this.pendingNavQuestion = { kind, onAnswer, onCancel, timeoutTimer };
+    console.log(`[NAV] PENDING_SET kind=${kind}`);
+  }
+
+  public clearPendingNavQuestion(reason: string): void {
+    const pending = this.pendingNavQuestion;
+    if (!pending) return;
+    if (pending.timeoutTimer) {
+      clearTimeout(pending.timeoutTimer);
+    }
+    this.pendingNavQuestion = null;
+    console.log(`[NAV] PENDING_CLEAR reason=${reason}`);
+    this.resolvePendingListenWaiter('');
+    pending.onCancel?.();
+  }
+
+  private resolvePendingListenWaiter(transcript: string): void {
+    const waiter = this.pendingListenWaiter;
+    if (!waiter) return;
+    this.pendingListenWaiter = null;
+    waiter(transcript);
+  }
+
+  /**
+   * Wait for TTS finish + 300ms, then start listening using the exact same
+   * mic button path (beepAndWait + startListening) while routing the answer
+   * to the pending navigation question.
+   */
+  public async listenForPendingNavQuestion(
+    kind: 'confirm' | 'choice',
+    timeoutMs: number
+  ): Promise<string> {
+    this.suppressWakeRestart = true;
+    await this.waitUntilTtsIdle();
+    const postTtsBufferMs = this.lastTtsFinishSource === 'fallback' ? 500 : 300;
+    const sinceTtsFinish = Date.now() - this.lastTtsFinishAt;
+    const remainingWait = Math.max(0, postTtsBufferMs - sinceTtsFinish);
+    if (remainingWait > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, remainingWait));
+    }
+
+    if (!this.pendingNavQuestion) {
+      return '';
+    }
+
+    return new Promise<string>((resolve) => {
+      this.pendingListenWaiter = resolve;
+      this.sttRetryUsed = false;
+      this.failureSpokenThisTap = false;
+      void (async () => {
+        try {
+          if (this.state === 'LISTENING') {
+            await this.cancelListening();
+          }
+          await this.beepAndWait();
+          if (!this.pendingNavQuestion) {
+            this.resolvePendingListenWaiter('');
+            return;
+          }
+          await this.startListening({ maxMs: timeoutMs });
+        } catch {
+          this.resolvePendingListenWaiter('');
+        }
+      })();
+    });
+  }
+
+  public getLastNavListenMeta(): { elapsed: number; endReason: string } {
+    return { ...this.lastNavListenMeta };
+  }
+
+  public resumeWakeAfterNavFlow(): void {
+    this.suppressWakeRestart = false;
+    if (this.wakeResumeTimer) {
+      clearTimeout(this.wakeResumeTimer);
+    }
+    this.wakeResumeTimer = setTimeout(() => {
+      this.wakeResumeTimer = null;
+      if (!this.suppressWakeRestart && this.state === 'IDLE') {
+        void this.wakeService.restartAfterCommandStt();
+      }
+    }, 300);
+  }
+
+  public async listenCandidates(
+    timeoutMs: number = 10000,
+    skipBeep: boolean = false,
+    options?: { suppressWakeRestart?: boolean; cueMode?: 'beep' | 'nav' | 'none' }
+  ): Promise<string[]> {
+    const cueMode = options?.cueMode ?? (skipBeep ? 'none' : 'beep');
+    if (options?.suppressWakeRestart !== undefined) {
+      this.suppressWakeRestart = options.suppressWakeRestart;
+    }
+    if (this.wakeResumeTimer) {
+      clearTimeout(this.wakeResumeTimer);
+      this.wakeResumeTimer = null;
+    }
+
+    console.log(`[NAV] LISTEN_REQUEST timeoutMs=${timeoutMs} skipBeep=${skipBeep} cueMode=${cueMode}`);
+
+    const ttsWaitStart = Date.now();
     // Never start listening inside the same tick as TTS finish; wait for TTS finish + 300ms
     await this.waitUntilTtsIdle();
-    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    const ttsWaitMs = Date.now() - ttsWaitStart;
+    const ttsDoneAt = Date.now();
+    console.log(`[NAV] TTS_DONE_EVENT source=${this.lastTtsFinishSource} ms=${ttsWaitMs}`);
+
+    const postTtsBufferMs = this.lastTtsFinishSource === 'fallback' ? 500 : 300;
+    const sinceTtsFinish = Date.now() - this.lastTtsFinishAt;
+    const remainingWait = Math.max(0, postTtsBufferMs - sinceTtsFinish);
+    if (remainingWait > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, remainingWait));
+    }
 
     if (this.state === 'LISTENING') {
       await this.cancelListening();
@@ -623,16 +795,25 @@ export class VoiceController {
     const available = this.checkRecognitionAvailable();
     if (!available) {
       this.logEvent('RECOGNIZER_UNAVAILABLE');
+      this.lastNavListenMeta = { elapsed: 0, endReason: 'unavailable' };
+      console.log('[NAV] LISTEN_END reason=unavailable elapsed=0 text_len=0');
       return [];
     }
 
     const hasPermission = await this.ensureSpeechPermission();
     if (!hasPermission) {
       this.logEvent('PERMISSION_DENIED');
+      this.lastNavListenMeta = { elapsed: 0, endReason: 'permission_denied' };
+      console.log('[NAV] LISTEN_END reason=permission_denied elapsed=0 text_len=0');
       return [];
     }
 
-    await this.beepAndWait();
+    if (cueMode === 'beep') {
+      await this.beepAndWait();
+    } else if (cueMode === 'nav') {
+      await playNavStartCue();
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    }
 
     return new Promise<string[]>((resolve) => {
       this.clearListenTimers();
@@ -656,8 +837,11 @@ export class VoiceController {
         }
         this.postStopTimer = setTimeout(() => {
           if (this.state === 'LISTENING') {
+            const elapsed = Date.now() - this.sttSessionStartedAt;
             const partial = this.lastPartialTranscript.trim();
             this.lastPartialTranscript = '';
+            this.lastNavListenMeta = { elapsed, endReason: 'timeout' };
+            console.log(`[NAV] LISTEN_END reason=timeout elapsed=${elapsed} text_len=${partial.length}`);
             this.setState('IDLE');
             this.resolveActiveListen(partial ? [partial] : []);
           }
@@ -688,6 +872,9 @@ export class VoiceController {
             } catch (err) {
               const msg = err instanceof Error ? err.message : JSON.stringify(err);
               this.logEvent(`STT_RECOVER_ERR: ${msg}`);
+              const elapsed = Date.now() - this.sttSessionStartedAt;
+              this.lastNavListenMeta = { elapsed, endReason: 'recover_error' };
+              console.log(`[NAV] LISTEN_END reason=recover_error elapsed=${elapsed} text_len=0`);
               this.clearListenTimers();
               this.setState('IDLE');
               this.resolveActiveListen([]);
@@ -697,6 +884,7 @@ export class VoiceController {
       }, 1500);
 
       try {
+        console.log(`[NAV] MIC_OPEN ms=${Date.now() - ttsDoneAt}`);
         ExpoSpeechRecognitionModule.start({
           lang: 'en-IN',
           interimResults: true,
@@ -707,14 +895,21 @@ export class VoiceController {
         this.clearListenTimers();
         const msg = err instanceof Error ? err.message : JSON.stringify(err);
         this.logEvent(`STT_START_ERR: ${msg}`);
+        const elapsed = Date.now() - this.sttSessionStartedAt;
+        this.lastNavListenMeta = { elapsed, endReason: 'start_error' };
+        console.log(`[NAV] LISTEN_END reason=start_error elapsed=${elapsed} text_len=0`);
         this.setState('IDLE');
         this.resolveActiveListen([]);
       }
     });
   }
 
-  public async listenOnce(timeoutMs: number = 7000): Promise<string> {
-    const candidates = await this.listenCandidates(timeoutMs);
+  public async listenOnce(
+    timeoutMs: number = 7000,
+    skipBeep: boolean = false,
+    options?: { suppressWakeRestart?: boolean; cueMode?: 'beep' | 'nav' | 'none' }
+  ): Promise<string> {
+    const candidates = await this.listenCandidates(timeoutMs, skipBeep, options);
     return candidates[0] ?? '';
   }
 
@@ -933,6 +1128,16 @@ export class VoiceController {
   }
 
   private async handleTranscriptInternal(cleaned: string, lang: string = 'en-IN'): Promise<void> {
+    if (this.pendingNavQuestion) {
+      const pending = this.pendingNavQuestion;
+      console.log(`[NAV] PENDING_ANSWER kind=${pending.kind} len=${cleaned.length}`);
+      this.logEvent(`[NAV] PENDING_ANSWER kind=${pending.kind} len=${cleaned.length}`);
+      this.setState('IDLE');
+      this.resolvePendingListenWaiter(cleaned);
+      pending.onAnswer(cleaned);
+      return;
+    }
+
     if (!cleaned) {
       this.logEvent('EMPTY_TRANSCRIPT');
       this.notifyDiagnosticError('EMPTY_TRANSCRIPT');
@@ -941,6 +1146,79 @@ export class VoiceController {
     }
 
     const matched = matchIntent(cleaned);
+
+    // ── Fast local answers: time, date (no network, no module dispatch) ──────
+    if (matched.intent === 'query_time' && matched.confidence >= 0.7) {
+      console.log('[AI] REQUEST kind=time');
+      const speech = getTimeSpeech();
+      console.log('[AI] RESULT status=ok ms=0');
+      this.setState('PROCESSING');
+      this.speakDirect(speech, 'HIGH');
+      return;
+    }
+    if (matched.intent === 'query_date' && matched.confidence >= 0.7) {
+      console.log('[AI] REQUEST kind=date');
+      const speech = getDateSpeech();
+      console.log('[AI] RESULT status=ok ms=0');
+      this.setState('PROCESSING');
+      this.speakDirect(speech, 'HIGH');
+      return;
+    }
+
+    // ── Weather: via backend /weather (location required) ───────────────────
+    if (matched.intent === 'query_weather' && matched.confidence >= 0.7) {
+      console.log('[AI] REQUEST kind=weather');
+      this.setState('PROCESSING');
+      void (async () => {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const Location = require('expo-location') as any;
+          const { status } = await Location.requestForegroundPermissionsAsync();
+          if (status !== 'granted') {
+            this.speakDirect('I need your location for the weather. Please allow location access in settings.', 'HIGH');
+            this.setState('IDLE');
+            return;
+          }
+          const loc = await Location.getLastKnownPositionAsync({});
+          const pos = loc ?? await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy?.Low ?? 4 });
+          if (!pos) {
+            this.speakDirect('I need internet for the weather.', 'HIGH');
+            this.setState('IDLE');
+            return;
+          }
+          const speech = await handleWeather(pos.coords.latitude, pos.coords.longitude);
+          this.speakDirect(speech || 'I need internet for the weather.', 'HIGH');
+        } catch {
+          this.speakDirect('I need internet for the weather.', 'HIGH');
+        } finally {
+          if (this.state === 'PROCESSING') this.setState('IDLE');
+        }
+      })();
+      return;
+    }
+
+    // ── AI fallback: ask_ai for general questions ────────────────────────────
+    // Requires >= 4 words, a question word, and never fires for commands/near-commands.
+    // Do not start a Gemini call while a scan or navigation is active unless explicitly asked.
+    const explicitAsk = /^\s*(ask|question|what is this|describe|what is in front of me)\b/i.test(cleaned);
+    if (shouldRouteToAskAi(cleaned, matched) && (!this.obstacleOrNavActive || explicitAsk)) {
+      console.log('[AI] REQUEST kind=ask');
+      this.setState('PROCESSING');
+      void (async () => {
+        try {
+          const answer = await handleAskAi(cleaned, { lang });
+          if (answer) {
+            this.speakDirect(answer, 'NORMAL');
+          }
+        } catch {
+          this.speakDirect("I can't answer that right now.", 'NORMAL');
+        } finally {
+          if (this.state === 'PROCESSING') this.setState('IDLE');
+        }
+      })();
+      return;
+    }
+
     if (matched.intent === 'read_text') this.activeModuleId = 'text';
     else if (matched.intent === 'detect_objects') this.activeModuleId = 'obstacle';
     else if (matched.intent === 'navigate') this.activeModuleId = 'navigation';
@@ -996,27 +1274,39 @@ export class VoiceController {
     };
     const isObstacleContinue =
       this.activeModuleId === 'obstacle' && /^\s*(continue|keep going)\s*$/i.test(cleaned);
-    const messages = isObstacleContinue
-      ? ((await this.registry.get('obstacle')?.handle(featureCtx)) ?? [])
-      : await this.registry.dispatchWithFallback(featureCtx, 10000);
+    console.log(`[REL] FEATURE_START name=${isObstacleContinue ? 'obstacle' : 'voice_dispatch'}`);
+    let messages;
+    try {
+      messages = isObstacleContinue
+        ? ((await this.registry.get('obstacle')?.handle(featureCtx)) ?? [])
+        : await this.registry.dispatchWithFallback(featureCtx, 10000);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.log(`[REL] FEATURE_FAIL name=${this.activeModuleId ?? 'voice_dispatch'} reason=${reason}`);
+      throw err;
+    }
 
     if (this.speechCancelled || sessionId !== this.readingSessionId) {
       this.logEvent('DISPATCH_DROPPED reason=cancelled');
+      console.log(`[REL] FEATURE_OK name=${this.activeModuleId ?? 'voice_dispatch'} reason=cancelled`);
       return;
     }
 
     if (messages.length === 0) {
       if (spokeViaCue) {
+        console.log(`[REL] FEATURE_OK name=${this.activeModuleId ?? 'voice_dispatch'} reason=speak_cue`);
         this.logEvent('HANDLED_VIA_SPEAK_CUE');
         if (this.state === 'PROCESSING') {
           this.setState('IDLE');
         }
       } else {
+        console.log(`[REL] FEATURE_FAIL name=${this.activeModuleId ?? 'voice_dispatch'} reason=unmatched`);
         this.totalChunks = 1;
         this.currentChunkIndex = 1;
         this.speakDirect("I'm not sure. Please try again.", 'NORMAL');
       }
     } else {
+      console.log(`[REL] FEATURE_OK name=${this.activeModuleId ?? 'voice_dispatch'} reason=messages_${messages.length}`);
       // Drop any unspoken queued cues before speaking final results
       this.arbiter.dropQueuedWhere((m) => m.id === '__cue__');
       this.totalChunks = messages.length;
@@ -1028,13 +1318,15 @@ export class VoiceController {
     }
   }
 
-  public onTtsFinished(): void {
+  public onTtsFinished(source: 'finish' | 'fallback' | 'error' = 'finish'): void {
     this.clearTtsFallbackTimer();
     if (this.state !== 'SPEAKING') return;
 
+    this.lastTtsFinishSource = source;
+    this.lastTtsFinishAt = Date.now();
     this.ttsActiveUtterance = false;
     this.wakeService.notifyTtsEdge();
-    this.logEvent('TTS_EVENT finish');
+    this.logEvent(`TTS_EVENT ${source}`);
 
     if (this.speechCancelled) {
       if (this.pendingChunks.length > 0) {
@@ -1082,6 +1374,7 @@ export class VoiceController {
   }
 
   public destroy(): void {
+    this.clearPendingNavQuestion('destroy');
     this.clearListenTimers();
     this.clearTtsFallbackTimer();
     this.watchdog.cancel();
@@ -1161,7 +1454,50 @@ export class VoiceController {
           this.lastPartialTranscript = transcript;
         }
         if (this.state !== 'LISTENING') return;
+        const trimmed = transcript.trim();
+        if (this.activeListenResolve && trimmed.length > 0) {
+          console.log(
+            `[NAV] LISTEN_RESULT len=${trimmed.length} isFinal=${e.isFinal} ms=${Date.now() - this.sttSessionStartedAt}`
+          );
+          if (
+            !e.isFinal &&
+            /\b(yes|yeah|yep|ok|okay|sure|start|go|ahead|correct|right|haan|haa|houdu|avunu|no|nope|cancel|stop|don't|dont|wrong|nahi|illa|beda|one|first|two|second|three|third|last|repeat|next|none|1|2|3)\b/i.test(
+              trimmed
+            )
+          ) {
+            if (this.partialStableTimer) clearTimeout(this.partialStableTimer);
+            this.partialStableTimer = setTimeout(() => {
+              this.partialStableTimer = null;
+              if (this.state === 'LISTENING' && this.activeListenResolve) {
+                const stableText = this.lastPartialTranscript.trim();
+                if (stableText) {
+                  try {
+                    ExpoSpeechRecognitionModule.stop();
+                  } catch {
+                    // ignore
+                  }
+                  this.postStopTimer = setTimeout(() => {
+                    if (this.state === 'LISTENING' && this.activeListenResolve) {
+                      const elapsed = Date.now() - this.sttSessionStartedAt;
+                      this.clearListenTimers();
+                      this.activeSttSessionId = 0;
+                      this.recognizerPotentiallyActive = false;
+                      this.lastPartialTranscript = '';
+                      this.lastNavListenMeta = { elapsed, endReason: 'partial_stable' };
+                      console.log(
+                        `[NAV] LISTEN_END reason=partial_stable elapsed=${elapsed} text_len=${stableText.length}`
+                      );
+                      this.setState('IDLE');
+                      this.resolveActiveListen([stableText]);
+                    }
+                  }, POST_STOP_GRACE_MS);
+                }
+              }
+            }, 600);
+          }
+        }
         if (e.isFinal) {
+          const elapsed = Date.now() - this.sttSessionStartedAt;
           this.clearListenTimers();
           this.activeSttSessionId = 0;
           this.recognizerPotentiallyActive = false;
@@ -1170,9 +1506,12 @@ export class VoiceController {
             const allCandidates = (e.results ?? [])
               .map((r) => r.transcript?.trim() ?? '')
               .filter((t) => t.length > 0);
-            if (allCandidates.length === 0 && transcript.trim()) {
-              allCandidates.push(transcript.trim());
+            if (allCandidates.length === 0 && trimmed) {
+              allCandidates.push(trimmed);
             }
+            const totalLen = allCandidates[0]?.length ?? 0;
+            this.lastNavListenMeta = { elapsed, endReason: 'result' };
+            console.log(`[NAV] LISTEN_END reason=result elapsed=${elapsed} text_len=${totalLen}`);
             this.setState('IDLE');
             this.resolveActiveListen(allCandidates);
             return;
@@ -1212,11 +1551,29 @@ export class VoiceController {
 
         if (e.error === 'aborted') {
           if (this.activeListenResolve) {
+            this.lastNavListenMeta = { elapsed, endReason: 'aborted' };
+            console.log(`[NAV] LISTEN_END reason=aborted elapsed=${elapsed} text_len=0`);
             this.setState('IDLE');
             this.resolveActiveListen([]);
             return;
           }
-          if (this.wakeListenActive) {
+          if (this.pendingNavQuestion) {
+          const elapsed = Date.now() - this.sttSessionStartedAt;
+          if (partial) {
+            void this.handleTranscript(partial, 'en-IN');
+            return;
+          }
+          const reason = `${e.error}_${e.code ?? 'none'}`;
+          this.lastNavListenMeta = { elapsed, endReason: reason };
+          console.log(`[NAV] PENDING_ANSWER kind=${this.pendingNavQuestion.kind} len=0 reason=error_${reason}`);
+          this.setState('IDLE');
+          const pending = this.pendingNavQuestion;
+          this.resolvePendingListenWaiter('');
+          pending.onAnswer('');
+          return;
+        }
+
+        if (this.wakeListenActive) {
             this.wakeListenActive = false;
             this.resumePausedContext('stt_aborted');
             return;
@@ -1226,8 +1583,27 @@ export class VoiceController {
         }
 
         if (this.activeListenResolve) {
+          const reason = `${e.error}_${e.code ?? 'none'}`;
+          this.lastNavListenMeta = { elapsed, endReason: reason };
+          console.log(`[NAV] LISTEN_END reason=error_${reason} elapsed=${elapsed} text_len=${partial.length}`);
           this.setState('IDLE');
-          this.resolveActiveListen([]);
+          this.resolveActiveListen(partial ? [partial] : []);
+          return;
+        }
+
+        if (this.pendingNavQuestion) {
+          const elapsed = Date.now() - this.sttSessionStartedAt;
+          if (partial) {
+            void this.handleTranscript(partial, 'en-IN');
+            return;
+          }
+          const reason = `${e.error}_${e.code ?? 'none'}`;
+          this.lastNavListenMeta = { elapsed, endReason: reason };
+          console.log(`[NAV] PENDING_ANSWER kind=${this.pendingNavQuestion.kind} len=0 reason=error_${reason}`);
+          this.setState('IDLE');
+          const pending = this.pendingNavQuestion;
+          this.resolvePendingListenWaiter('');
+          pending.onAnswer('');
           return;
         }
 
@@ -1258,6 +1634,9 @@ export class VoiceController {
       if (this.activeListenResolve) {
         const text = this.lastPartialTranscript.trim();
         this.lastPartialTranscript = '';
+        const endReason = text ? 'result' : 'no-speech';
+        this.lastNavListenMeta = { elapsed, endReason };
+        console.log(`[NAV] LISTEN_END reason=${endReason} elapsed=${elapsed} text_len=${text.length}`);
         this.setState('IDLE');
         this.resolveActiveListen(text ? [text] : []);
         return;
@@ -1270,6 +1649,13 @@ export class VoiceController {
       } else if (elapsed < 1500 && !this.sttRetryUsed) {
         this.logEvent(`[VC] STT_FAILED reason=instant_end ms=${elapsed}`);
         this.scheduleInstantRetry();
+      } else if (this.pendingNavQuestion) {
+        this.lastNavListenMeta = { elapsed, endReason: 'no-speech' };
+        console.log(`[NAV] PENDING_ANSWER kind=${this.pendingNavQuestion.kind} len=0 reason=no-speech`);
+        this.setState('IDLE');
+        const pending = this.pendingNavQuestion;
+        this.resolvePendingListenWaiter('');
+        pending.onAnswer('');
       } else if (this.wakeListenActive) {
         this.wakeListenActive = false;
         this.resumePausedContext('empty_end');
@@ -1295,7 +1681,7 @@ export class VoiceController {
     const onError = () => {
       this.ttsActiveUtterance = false;
       this.logEvent('TTS_EVENT error');
-      this.onTtsFinished();
+      this.onTtsFinished('error');
     };
     const onCancel = () => {
       this.ttsActiveUtterance = false;
@@ -1361,6 +1747,16 @@ export class VoiceController {
           const text = this.lastPartialTranscript;
           this.lastPartialTranscript = '';
           void this.handleTranscript(text, 'en-IN');
+        } else if (this.pendingNavQuestion) {
+          this.activeSttSessionId = 0;
+          this.recognizerPotentiallyActive = false;
+          const elapsed = Date.now() - this.sttSessionStartedAt;
+          this.lastNavListenMeta = { elapsed, endReason: 'timeout' };
+          console.log(`[NAV] PENDING_ANSWER kind=${this.pendingNavQuestion.kind} len=0 reason=timeout`);
+          this.setState('IDLE');
+          const pending = this.pendingNavQuestion;
+          this.resolvePendingListenWaiter('');
+          pending.onAnswer('');
         } else if (this.wakeListenActive) {
           this.wakeListenActive = false;
           this.resumePausedContext('listen_timeout_5s');
@@ -1479,7 +1875,7 @@ export class VoiceController {
       } else if (this.pendingResumeAfterSpeech) {
         this.pendingResumeAfterSpeech = false;
         this.resumePausedContext('setting');
-      } else if (!this.wakeListenActive) {
+      } else if (!this.wakeListenActive && !this.suppressWakeRestart) {
         this.wakeCommandActive = false;
         void this.wakeService.restartAfterCommandStt();
       }
@@ -1548,7 +1944,7 @@ export class VoiceController {
       this.ttsFallbackTimer = setTimeout(() => {
         if (this.state === 'SPEAKING') {
           this.logEvent(`TTS_FALLBACK_2S (${fallbackMs}ms)`);
-          this.onTtsFinished();
+          this.onTtsFinished('fallback');
         }
       }, fallbackMs);
 
@@ -1595,6 +1991,10 @@ export class VoiceController {
     if (this.instantRetryTimer) {
       clearTimeout(this.instantRetryTimer);
       this.instantRetryTimer = null;
+    }
+    if (this.partialStableTimer) {
+      clearTimeout(this.partialStableTimer);
+      this.partialStableTimer = null;
     }
   }
 

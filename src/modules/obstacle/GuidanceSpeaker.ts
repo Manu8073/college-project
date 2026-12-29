@@ -224,11 +224,27 @@ export class GuidanceSpeaker {
     );
 
     const frameArea = frameWidth > 0 && frameHeight > 0 ? frameWidth * frameHeight : 0;
+    const laneArea = frameArea > 0 ? frameArea / 3 : 0;
+    const laneThirdW = frameWidth / 3;
     const hasLargeAnyBox =
       frameArea > 0 &&
       detections.some((d) => {
-        const area = Math.max(0, d.box.x2 - d.box.x1) * Math.max(0, d.box.y2 - d.box.y1);
-        return area / frameArea > LARGE_ANY_BOX_AREA_RATIO;
+        const bw = Math.max(0, d.box.x2 - d.box.x1);
+        const bh = Math.max(0, d.box.y2 - d.box.y1);
+        const area = bw * bh;
+        if (area / frameArea > LARGE_ANY_BOX_AREA_RATIO) {
+          return true;
+        }
+        // Check >35% coverage of any single lane (left, centre, right)
+        for (let laneIdx = 0; laneIdx < 3; laneIdx++) {
+          const lx1 = laneIdx * laneThirdW;
+          const lx2 = (laneIdx + 1) * laneThirdW;
+          const overlapW = Math.max(0, Math.min(d.box.x2, lx2) - Math.max(d.box.x1, lx1));
+          if ((overlapW * bh) / laneArea > LARGE_ANY_BOX_AREA_RATIO) {
+            return true;
+          }
+        }
+        return false;
       });
 
     let candidate: string | null = null;
@@ -236,7 +252,7 @@ export class GuidanceSpeaker {
     let isClearMsg = false;
     let stateKey = '';
     let spokenDirection: ObstacleDirection | null = null;
-    let spokenDistance: ObstacleDistance | null = primary?.distance ?? null;
+    const spokenDistance: ObstacleDistance | null = primary?.distance ?? null;
     let chosenAdviceSide: 'left' | 'right' | null = null;
 
     if (fps > 0 && fps < 2) {
@@ -245,11 +261,17 @@ export class GuidanceSpeaker {
       stateKey = 'slow_fps';
     } else if (leftBlocked && centreBlocked && rightBlocked) {
       this.consecutiveClear = 0;
-      isStop = true;
       const obj = primary ? capitalizeFirst(primary.friendlyName) : 'Obstacle';
       const dist = primary?.distance ?? 'close';
-      spokenDirection = 'ahead';
-      candidate = `${obj} ahead, ${dist}. Stop. No clear way.`;
+      const lessBlockedSide: 'Left' | 'Right' = scores.left <= scores.right ? 'Left' : 'Right';
+      if (dist === 'very close') {
+        isStop = true;
+        spokenDirection = 'ahead';
+        candidate = `${obj} ahead, very close. Stop. ${lessBlockedSide} looks clearer.`;
+      } else {
+        spokenDirection = 'ahead';
+        candidate = 'Obstacles on both sides. Slow down.';
+      }
       stateKey = `all_blocked:${obj}:${dist}`;
     } else if (centreBlocked && primary && primary.distance === 'very close') {
       this.consecutiveClear = 0;
@@ -257,14 +279,11 @@ export class GuidanceSpeaker {
       const obj = capitalizeFirst(primary.friendlyName);
       const preferred: 'left' | 'right' = scores.left <= scores.right ? 'left' : 'right';
       const advice = this.resolveAdviceSide(preferred, scores, worstScore, now);
+      const sideLabel = capitalizeFirst(advice.side ?? preferred);
       chosenAdviceSide = advice.side;
       spokenDirection = 'ahead';
-      if (advice.side) {
-        candidate = `${obj} ahead, very close. Stop. ${capitalizeFirst(advice.side)} looks clearer.`;
-      } else {
-        candidate = `${obj} ahead, very close. Stop. No clear way.`;
-      }
-      stateKey = `very_close:${obj}:ahead:${advice.side ?? 'none'}`;
+      candidate = `${obj} ahead, very close. Stop. ${sideLabel} looks clearer.`;
+      stateKey = `very_close:${obj}:ahead:${advice.side ?? preferred}`;
     } else if (leftBlocked && rightBlocked && !centreBlocked) {
       this.consecutiveClear = 0;
       candidate = 'Obstacles on both sides. Slow down.';
@@ -302,26 +321,21 @@ export class GuidanceSpeaker {
       if (primary.distance === 'very close') {
         isStop = true;
         spokenDirection = 'ahead';
-        if (advice.side) {
-          candidate = `${obj} ahead, very close. Stop. ${capitalizeFirst(advice.side)} looks clearer.`;
-        } else {
-          candidate = `${obj} ahead, very close. Stop. No clear way.`;
-        }
+        const sideLabel = capitalizeFirst(advice.side ?? preferred);
+        candidate = `${obj} ahead, very close. Stop. ${sideLabel} looks clearer.`;
       } else if (advice.side) {
         spokenDirection = pDir;
         candidate = `${obj} ${formatWhere(pDir)}, ${primary.distance}. Path looks clear on your ${advice.side}.`;
       } else {
-        isStop = true;
         spokenDirection = 'ahead';
-        candidate = `${obj} ahead, ${primary.distance}. Stop. No clear way.`;
+        candidate = 'Obstacles on both sides. Slow down.';
       }
       stateKey = `one:${obj}:${spokenDirection}:${primary.distance}:${advice.side ?? 'none'}`;
     } else if (hasLargeAnyBox) {
+      // Treat any large box (>35% of frame or lane) as blocking: never say clear ahead; say nothing if unsure
       this.consecutiveClear = 0;
-      spokenDirection = 'ahead';
-      spokenDistance = 'close';
-      candidate = 'Large object ahead, close.';
-      stateKey = 'large_non_hazard:ahead:none';
+      candidate = null;
+      stateKey = '';
     } else if (
       scores.left < CLEAR_LANE_SCORE_MAX &&
       scores.centre < CLEAR_LANE_SCORE_MAX &&

@@ -52,11 +52,10 @@ export class SpeechArbiter {
     if (this.currentMessage) {
       const currentPri = PRIORITY_ORDER[this.currentMessage.priority];
       const incomingPri = PRIORITY_ORDER[message.priority];
-      const isCriticalGuidance = message.id === '__guidance__' && message.priority === 'CRITICAL';
       const isNonCriticalGuidance = message.id === '__guidance__' && message.priority !== 'CRITICAL';
 
-      if (isCriticalGuidance || (!isNonCriticalGuidance && incomingPri > currentPri)) {
-        // Interrupt current speech (for guidance: stop+speak ONLY for CRITICAL)
+      // Do not cancel a sentence that is mid-speech for one of same or lower severity
+      if (!isNonCriticalGuidance && incomingPri > currentPri) {
         this.onInterruptCallback?.();
         this.currentMessage = null;
         this.dispatch(message);

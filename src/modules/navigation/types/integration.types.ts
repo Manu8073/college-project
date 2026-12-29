@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import type { NetraTheme } from '../../../ui/theme/tokens';
 import type { GpsCoordinate, NavigationStatus } from './navigation.types';
 
 /**
@@ -34,6 +35,11 @@ export interface NavigationCompletionResult {
 /**
  * Public props for mounting the Navigation Module inside the main application.
  */
+export interface NavListenOptions {
+  suppressWakeRestart?: boolean;
+  cueMode?: 'beep' | 'nav' | 'none';
+}
+
 export interface NavigationModuleProps {
   /** Shared SOS service from the main app. */
   sosService: SosServiceInterface;
@@ -48,10 +54,21 @@ export interface NavigationModuleProps {
   /** Whether obstacle camera preview is shown in split view (default true). */
   obstacleMode?: boolean;
   /** Single-owner STT callbacks delegated to main app VoiceController. */
-  listenOnce?: (timeoutMs?: number) => Promise<string>;
-  listenCandidates?: (timeoutMs?: number) => Promise<string[]>;
+  listenOnce?: (timeoutMs?: number, skipBeep?: boolean, options?: NavListenOptions) => Promise<string>;
+  listenCandidates?: (timeoutMs?: number, skipBeep?: boolean, options?: NavListenOptions) => Promise<string[]>;
   cancelListen?: () => Promise<void> | void;
   recreateRecognizer?: () => Promise<void>;
+  getLastNavListenMeta?: () => { elapsed: number; endReason: string };
+  resumeWakeAfterNavFlow?: () => void;
+  setPendingNavQuestion?: (
+    kind: 'confirm' | 'choice',
+    onAnswer: (transcript: string) => void,
+    onCancel?: () => void,
+  ) => void;
+  clearPendingNavQuestion?: (reason: string) => void;
+  listenForPendingNavQuestion?: (kind: 'confirm' | 'choice', timeoutMs: number) => Promise<string>;
+  hasPendingNavQuestion?: () => boolean;
+  onMicButtonPress?: () => Promise<void>;
   /** Start/stop obstacle detection stream using main app CameraService + ObstacleModule. */
   onStartObstacleScan?: () => void;
   onStopObstacleScan?: () => void;
@@ -59,5 +76,11 @@ export interface NavigationModuleProps {
   onReadTextDuringNav?: () => Promise<void>;
   /** Called when the user ends navigation and wants to return to the main app. */
   onNavigationEnd: (result: NavigationCompletionResult) => void;
+  /** Optional UI theme tokens (Light / Dark / High Contrast). */
+  theme?: NetraTheme;
+  /** Optional reduce-motion preference. */
+  reduceMotion?: boolean;
+  /** Optional vibration preference. */
+  vibrationEnabled?: boolean;
 }
 

@@ -4,19 +4,20 @@ import {
   Modal,
   NativeModules,
   Pressable,
-  ScrollView,
   StatusBar,
   StyleSheet,
-  Switch,
   Text,
-  TextInput,
   TouchableOpacity,
   TurboModuleRegistry,
+  useColorScheme,
   Vibration,
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { MicButton } from './src/ui/MicButton';
+import { HomeScreen } from './src/screens/HomeScreen';
+import { SettingsScreen } from './src/screens/SettingsScreen';
+import { resolveTheme, type ThemeKey } from './src/ui/theme';
+import { CameraCardHud, type ActiveCameraFeature } from './src/ui/CameraCardHud';
 import { CameraOverlay } from './src/ui/CameraOverlay';
 import { DevOverlay } from './src/ui/DevOverlay';
 import { palette } from './src/ui/colors';
@@ -45,12 +46,15 @@ import {
   markFirstRunDisclaimerShown,
   markWakeFirstRunShown,
   parseSettingsVoiceCommand,
+  saveAppSettings,
   setListenWhileSpeaking,
+  setNavCameraEnabled,
+  setReduceMotion,
   setSosContact,
+  setTheme,
   setVibrationSetting,
   setWakeWordEnabled,
   setWakeWordSensitivity,
-  WakeSensitivity,
 } from './src/core/AppSettings';
 import { SosController } from './src/core/SosService';
 import {
@@ -68,31 +72,32 @@ interface NavSessionState {
 export default function App() {
   const [voiceState, setVoiceState] = useState<VoiceState>('IDLE');
   const [events, setEvents] = useState<VCEvent[]>([]);
-  const [statusText, setStatusText] = useState('NETRA Ready');
+  const [, setStatusText] = useState('NETRA Ready');
   const [lastSpoken, setLastSpoken] = useState(SAFETY_DISCLAIMER);
+  const [themeKey, setThemeKey] = useState<ThemeKey>(() => loadAppSettings().theme);
+  const [reduceMotion, setReduceMotionState] = useState(() => loadAppSettings().reduceMotion);
+  const colorScheme = useColorScheme();
+  const activeTheme = resolveTheme(themeKey, colorScheme === 'dark');
   const [diagError, setDiagError] = useState<string | null>(null);
   const [hasCameraPermission, setHasCameraPermission] = useState(false);
   const [navSession, setNavSession] = useState<NavSessionState>({
     active: false,
     destinationQuery: null,
   });
-  const [navObstacleMode, setNavObstacleMode] = useState(true);
+  const [navObstacleMode, setNavObstacleMode] = useState(() => loadAppSettings().navCameraEnabled);
   const [navStreaming, setNavStreaming] = useState(false);
   const [homeStreaming, setHomeStreaming] = useState(cameraService.isStreaming());
   const [homeCapturingPhoto, setHomeCapturingPhoto] = useState(false);
   const [homeCameraPreOpen, setHomeCameraPreOpen] = useState(false);
+  const [activeCameraFeature, setActiveCameraFeature] = useState<ActiveCameraFeature | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [typingContactOpen, setTypingContactOpen] = useState(false);
-  const [showDevMonitor, setShowDevMonitor] = useState(false);
+  const [showDevMonitor] = useState(false);
   const [sosSecondsLeft, setSosSecondsLeft] = useState<number | null>(null);
   const [appSettingsState, setAppSettingsState] = useState(() => loadAppSettings());
+  const [cautionVisible, setCautionVisible] = useState(
+    () => !loadAppSettings().firstRunDisclaimerShown
+  );
   const [wakeEngineStatus, setWakeEngineStatus] = useState<'active' | 'disabled'>('disabled');
-  const [contactNameInput, setContactNameInput] = useState(
-    () => loadAppSettings().sosContact?.name ?? ''
-  );
-  const [contactPhoneInput, setContactPhoneInput] = useState(
-    () => loadAppSettings().sosContact?.phone ?? ''
-  );
   const [forceTestCrash, setForceTestCrash] = useState(false);
 
   const controllerRef = useRef<VoiceController | null>(null);
@@ -121,7 +126,6 @@ export default function App() {
     if (settingsOpenRef.current) {
       console.log('[SET] CLOSE');
       setSettingsOpen(false);
-      setTypingContactOpen(false);
     }
   }, []);
 
@@ -153,8 +157,6 @@ export default function App() {
       if (/\b(yes|yeah|ok|okay|save|confirm)\b/i.test(confirm)) {
         const updated = setSosContact({ name: 'Emergency Contact', phone: digits });
         setAppSettingsState(updated);
-        setContactNameInput('Emergency Contact');
-        setContactPhoneInput(digits);
         vc.speakDirect('Emergency contact saved.', 'HIGH');
       } else {
         vc.speakDirect('Emergency contact not saved.', 'NORMAL');
@@ -237,6 +239,16 @@ export default function App() {
               void controllerRef.current?.getWakeService().setEnabled(true);
               return [{ text: 'Wake word on.', priority: 'NORMAL', lang: 'en-IN' }];
             }
+            case 'online_questions_on': {
+              const s = saveAppSettings({ onlineQuestionsEnabled: true, onlineQuestionsConsentShown: true });
+              setAppSettingsState(s);
+              return [{ text: 'Online questions are on.', priority: 'NORMAL', lang: 'en-IN' }];
+            }
+            case 'online_questions_off': {
+              const s = saveAppSettings({ onlineQuestionsEnabled: false });
+              setAppSettingsState(s);
+              return [{ text: 'Online questions are off.', priority: 'NORMAL', lang: 'en-IN' }];
+            }
             case 'read_settings':
               return [{ text: formatSettingsSummary(), priority: 'NORMAL', lang: 'en-IN' }];
           }
@@ -250,12 +262,14 @@ export default function App() {
 
   const openNavigation = useCallback((destinationQuery: string | null) => {
     console.log(`[NAV] OPEN source=launcher query="${destinationQuery ?? ''}"`);
+    console.log('[REL] FEATURE_START name=navigation');
     closeSettings();
     setNavSession({ active: true, destinationQuery });
   }, [closeSettings]);
 
   const handleNavigationEnd = useCallback((result: NavigationCompletionResult) => {
     console.log(`[NAV] CLOSE reason=${result.reason} message="${result.message ?? ''}"`);
+    console.log(`[REL] FEATURE_OK name=navigation reason=${result.reason}`);
     if (navCamFailTimerRef.current) {
       clearTimeout(navCamFailTimerRef.current);
       navCamFailTimerRef.current = null;
@@ -267,6 +281,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    console.log('[REL] APP_START');
     const nativeStatus = {
       RNCNetInfo: Boolean(NativeModules.RNCNetInfo || TurboModuleRegistry.get('RNCNetInfo')),
       MLRNModule: Boolean(
@@ -307,8 +322,6 @@ export default function App() {
     setAppSettingsState(loaded);
     controllerRef.current?.setSpeechVolume(loaded.speechVolume);
     if (!loaded.firstRunDisclaimerShown) {
-      const updated = markFirstRunDisclaimerShown();
-      setAppSettingsState(updated);
       controllerRef.current?.speakDirect(SAFETY_DISCLAIMER, 'HIGH', 1);
     }
     void controllerRef.current?.initWakeWord().then((ok) => {
@@ -398,6 +411,15 @@ export default function App() {
       onTranscript: (t) => {
         setStatusText(`Heard: "${t}"`);
         if (
+          !getAppSettings().firstRunDisclaimerShown &&
+          /\b(i understand|understand|agree|accept)\b/i.test(t)
+        ) {
+          const updated = markFirstRunDisclaimerShown();
+          setAppSettingsState(updated);
+          setCautionVisible(false);
+          return;
+        }
+        if (
           sosControllerRef.current?.isCountingDown() &&
           /\b(stop|cancel|abort|no)\b/i.test(t)
         ) {
@@ -406,6 +428,13 @@ export default function App() {
         }
         if (/\b(detect|find|read|padho|odu|currency|money|note|rupee)\b/i.test(t)) {
           homeCamReasonRef.current = t.trim().slice(0, 24);
+          setActiveCameraFeature(
+            /\b(read|padho|odu)\b/i.test(t)
+              ? 'read'
+              : /\b(currency|money|note|rupee)\b/i.test(t)
+                ? 'currency'
+                : 'detect'
+          );
           setHomeCameraPreOpen(true);
           if (homePreOpenTimerRef.current) clearTimeout(homePreOpenTimerRef.current);
           homePreOpenTimerRef.current = setTimeout(() => setHomeCameraPreOpen(false), 4000);
@@ -438,6 +467,13 @@ export default function App() {
     Vibration.vibrate(30);
     if (/\b(detect|read|currency)\b/i.test(transcript)) {
       homeCamReasonRef.current = transcript;
+      setActiveCameraFeature(
+        /\bread\b/i.test(transcript)
+          ? 'read'
+          : /\bcurrency\b/i.test(transcript)
+            ? 'currency'
+            : 'detect'
+      );
       setHomeCameraPreOpen(true);
       if (homePreOpenTimerRef.current) clearTimeout(homePreOpenTimerRef.current);
       homePreOpenTimerRef.current = setTimeout(() => setHomeCameraPreOpen(false), 4000);
@@ -461,11 +497,13 @@ export default function App() {
   );
 
   const navListenOnce = useCallback(
-    (timeoutMs?: number) => controllerRef.current!.listenOnce(timeoutMs),
+    (timeoutMs?: number, skipBeep?: boolean, options?: { suppressWakeRestart?: boolean; cueMode?: 'beep' | 'nav' | 'none' }) =>
+      controllerRef.current!.listenOnce(timeoutMs, skipBeep, options),
     []
   );
   const navListenCandidates = useCallback(
-    (timeoutMs?: number) => controllerRef.current!.listenCandidates(timeoutMs),
+    (timeoutMs?: number, skipBeep?: boolean, options?: { suppressWakeRestart?: boolean; cueMode?: 'beep' | 'nav' | 'none' }) =>
+      controllerRef.current!.listenCandidates(timeoutMs, skipBeep, options),
     []
   );
   const navCancelListen = useCallback(
@@ -474,6 +512,36 @@ export default function App() {
   );
   const navRecreateRecognizer = useCallback(
     () => controllerRef.current!.recreateRecognizer(),
+    []
+  );
+  const navGetLastListenMeta = useCallback(
+    () => controllerRef.current!.getLastNavListenMeta(),
+    []
+  );
+  const navResumeWakeAfterFlow = useCallback(
+    () => controllerRef.current!.resumeWakeAfterNavFlow(),
+    []
+  );
+  const navSetPendingQuestion = useCallback(
+    (kind: 'confirm' | 'choice', onAnswer: (transcript: string) => void, onCancel?: () => void) =>
+      controllerRef.current!.setPendingNavQuestion(kind, onAnswer, onCancel),
+    []
+  );
+  const navClearPendingQuestion = useCallback(
+    (reason: string) => controllerRef.current!.clearPendingNavQuestion(reason),
+    []
+  );
+  const navListenForPendingQuestion = useCallback(
+    (kind: 'confirm' | 'choice', timeoutMs: number) =>
+      controllerRef.current!.listenForPendingNavQuestion(kind, timeoutMs),
+    []
+  );
+  const navHasPendingQuestion = useCallback(
+    () => controllerRef.current!.hasPendingNavQuestion(),
+    []
+  );
+  const navMicButtonPress = useCallback(
+    () => controllerRef.current!.handleMicButtonPress(),
     []
   );
   const navStartObstacleScan = useCallback(() => {
@@ -549,11 +617,11 @@ export default function App() {
   }, [navObstacleMode, navStartObstacleScan]);
   const navRenderCameraSlot = useCallback(() => null, []);
 
-  const winWidth = Dimensions.get('window').width;
   const winHeight = Dimensions.get('window').height;
-  const navCamW = Math.round(winWidth * 0.38);
-  const navCamH = Math.round(navCamW * 1.25);
-  const homeCamH = Math.round(winHeight * 0.43);
+  const navCamW = 110;
+  const navCamH = 150;
+  const homeCamTop = (StatusBar.currentHeight ?? 28) + 12;
+  const homeCamH = Math.round(winHeight * 0.42);
 
   const homeCameraExpanded =
     !navSession.active && (homeStreaming || homeCapturingPhoto || homeCameraPreOpen);
@@ -575,6 +643,7 @@ export default function App() {
       console.log(`[HOME] CAMERA_OPEN reason=${homeCamReasonRef.current}`);
     } else if (!homeCameraExpanded && prevHomeCamExpandedRef.current) {
       prevHomeCamExpandedRef.current = false;
+      setActiveCameraFeature(null);
       console.log('[HOME] CAMERA_CLOSE');
     }
   }, [homeCameraExpanded, navSession.active, closeSettings]);
@@ -624,75 +693,26 @@ export default function App() {
             listenCandidates={navListenCandidates}
             cancelListen={navCancelListen}
             recreateRecognizer={navRecreateRecognizer}
+            getLastNavListenMeta={navGetLastListenMeta}
+            resumeWakeAfterNavFlow={navResumeWakeAfterFlow}
+            setPendingNavQuestion={navSetPendingQuestion}
+            clearPendingNavQuestion={navClearPendingQuestion}
+            listenForPendingNavQuestion={navListenForPendingQuestion}
+            hasPendingNavQuestion={navHasPendingQuestion}
+            onMicButtonPress={navMicButtonPress}
             onStartObstacleScan={navStartObstacleScan}
             onStopObstacleScan={navStopObstacleScan}
             onReadTextDuringNav={navReadTextDuringNav}
             renderCameraSlot={navRenderCameraSlot}
             onNavigationEnd={handleNavigationEnd}
+            theme={activeTheme}
+            reduceMotion={reduceMotion}
+            vibrationEnabled={appSettingsState.vibrationEnabled}
           />
         </NavigationErrorBoundary>
       ) : (
-        <SafeAreaView style={styles.container}>
-          <StatusBar barStyle="light-content" />
-
-          {/* Top status line + visible Settings gear button (plus long-press on status) */}
-          <View style={styles.topRow}>
-            <Pressable
-              onLongPress={() => {
-                if (__DEV__) {
-                  setShowDevMonitor((v) => !v);
-                }
-                openSettings('long_press');
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Netra status. Long press for settings"
-              style={styles.statusContainer}
-            >
-              <Text style={styles.statusText} numberOfLines={1}>
-                {statusText}
-              </Text>
-            </Pressable>
-            <TouchableOpacity
-              style={styles.settingsGearButton}
-              onPress={() => {
-                if (appSettingsState.vibrationEnabled) {
-                  Vibration.vibrate(30);
-                }
-                openSettings('button');
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Settings"
-            >
-              <Text style={styles.settingsGearIcon}>⚙️</Text>
-              <Text style={styles.settingsGearText}>Settings</Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* Camera slot: ONLY shown when Detect, Find, Read text, or Currency is active */}
-          {homeCameraExpanded ? (
-            <View style={[styles.cameraWrapper, { height: homeCamH }]} />
-          ) : null}
-
-          {/* Last spoken card: large (28sp, 4 lines) when idle; compact (2 lines) when camera is open */}
-          <View
-            style={[
-              styles.lastSpokenCard,
-              !homeCameraExpanded && styles.lastSpokenCardExpanded,
-            ]}
-            accessible={true}
-            accessibilityLabel={`Last spoken: ${lastSpoken}`}
-          >
-            <Text style={styles.lastSpokenLabel}>LAST SPOKEN</Text>
-            <Text
-              style={[
-                styles.lastSpokenText,
-                !homeCameraExpanded && styles.lastSpokenTextExpanded,
-              ]}
-              numberOfLines={homeCameraExpanded ? 2 : 4}
-            >
-              {lastSpoken}
-            </Text>
-          </View>
+        <SafeAreaView style={[styles.container, { backgroundColor: activeTheme.background }]}>
+          <StatusBar barStyle={activeTheme.key === 'light' ? 'dark-content' : 'light-content'} />
 
           {__DEV__ && showDevMonitor && diagError ? (
             <View style={styles.diagErrorBox}>
@@ -702,448 +722,181 @@ export default function App() {
 
           {__DEV__ && showDevMonitor ? <DevOverlay currentState={voiceState} events={events} /> : null}
 
-          {/* Bottom controls: row of 4 buttons (min 72dp) + big Mic button BELOW */}
-          <View style={styles.bottomControls}>
-            <View style={styles.quickRow}>
-              <TouchableOpacity
-                style={styles.quickButton}
-                onPress={() => triggerCommand('detect objects')}
-                accessibilityRole="button"
-                accessibilityLabel="Detect objects"
-              >
-                <Text style={styles.quickButtonText} numberOfLines={1} adjustsFontSizeToFit>
-                  Detect
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.quickButton}
-                onPress={() => triggerCommand('read text')}
-                accessibilityRole="button"
-                accessibilityLabel="Read text"
-              >
-                <Text style={styles.quickButtonText} numberOfLines={1} adjustsFontSizeToFit>
-                  Read text
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.quickButton}
-                onPress={() => triggerCommand('check currency')}
-                accessibilityRole="button"
-                accessibilityLabel="Check currency"
-              >
-                <Text style={styles.quickButtonText} numberOfLines={1} adjustsFontSizeToFit>
-                  Currency
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.quickButton, styles.navQuickButton]}
-                onPress={() => {
-                  Vibration.vibrate(30);
-                  openNavigation(null);
-                }}
-                accessibilityRole="button"
-                accessibilityLabel="Navigate"
-              >
-                <Text style={[styles.quickButtonText, styles.navQuickButtonText]} numberOfLines={1} adjustsFontSizeToFit>
-                  Navigate
-                </Text>
-              </TouchableOpacity>
-            </View>
+          <HomeScreen
+            theme={activeTheme}
+            reduceMotion={reduceMotion}
+            cameraActive={homeCameraExpanded}
+            activeCameraFeature={activeCameraFeature}
+            cameraCardHeight={homeCamH}
+            lastSpoken={lastSpoken}
+            voiceState={voiceState}
+            vibrationEnabled={appSettingsState.vibrationEnabled}
+            onMicPress={handleMicPress}
+            onReplay={() => {
+              controllerRef.current?.speakDirect(lastSpoken, 'NORMAL');
+            }}
+            onSos={() => {
+              sosControllerRef.current?.startCountdown();
+            }}
+            onDetect={() => triggerCommand('detect objects')}
+            onRead={() => triggerCommand('read text')}
+            onCurrency={() => triggerCommand('check currency')}
+            onNavigate={() => {
+              if (appSettingsState.vibrationEnabled) {
+                Vibration.vibrate(30);
+              }
+              openNavigation(null);
+            }}
+            onSettings={() => {
+              if (appSettingsState.vibrationEnabled) {
+                Vibration.vibrate(30);
+              }
+              openSettings('button');
+            }}
+          />
 
-            <View style={styles.micArea}>
-              <MicButton voiceState={voiceState} onPress={handleMicPress} />
-            </View>
-          </View>
-
-          {/* Settings Modal (G3/G4: min 72dp rows, accessibilityLabel + value, Back button) */}
-          <Modal visible={settingsOpen} transparent={true} animationType="slide">
-            <View style={styles.modalBackdrop}>
-              <ScrollView contentContainerStyle={styles.modalCard}>
-                <Text style={styles.modalTitle}>Settings</Text>
-                <Text style={styles.disclaimerText}>{SAFETY_DISCLAIMER}</Text>
-
-                {/* Row 1: Speech speed */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Speech speed"
-                  accessibilityValue={{ text: `${appSettingsState.speechRateMultiplier.toFixed(2)} times` }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Speech speed</Text>
-                    <Text style={styles.settingValue}>
-                      {appSettingsState.speechRateMultiplier.toFixed(2)}x
-                    </Text>
-                  </View>
-                  <View style={styles.stepperGroup}>
-                    <TouchableOpacity
-                      style={styles.stepperBtn}
-                      onPress={() => {
-                        const s = adjustSpeechRate('slower');
-                        setAppSettingsState(s);
-                        controllerRef.current?.speakDirect('Speech slower.', 'NORMAL');
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Speech speed minus"
-                    >
-                      <Text style={styles.stepperBtnText}>-</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.stepperBtn}
-                      onPress={() => {
-                        const s = adjustSpeechRate('faster');
-                        setAppSettingsState(s);
-                        controllerRef.current?.speakDirect('Speech faster.', 'NORMAL');
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Speech speed plus"
-                    >
-                      <Text style={styles.stepperBtnText}>+</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-
-                {/* Row 2: Volume */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Speech volume"
-                  accessibilityValue={{ text: `${Math.round(appSettingsState.speechVolume * 100)} percent` }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Volume</Text>
-                    <Text style={styles.settingValue}>
-                      {Math.round(appSettingsState.speechVolume * 100)}%
-                    </Text>
-                  </View>
-                  <View style={styles.stepperGroup}>
-                    <TouchableOpacity
-                      style={styles.stepperBtn}
-                      onPress={() => {
-                        const s = adjustSpeechVolume('softer');
-                        setAppSettingsState(s);
-                        controllerRef.current?.setSpeechVolume(s.speechVolume);
-                        controllerRef.current?.speakDirect('Speech softer.', 'NORMAL');
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Volume minus"
-                    >
-                      <Text style={styles.stepperBtnText}>-</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.stepperBtn}
-                      onPress={() => {
-                        const s = adjustSpeechVolume('louder');
-                        setAppSettingsState(s);
-                        controllerRef.current?.setSpeechVolume(s.speechVolume);
-                        controllerRef.current?.speakDirect('Speech louder.', 'NORMAL');
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Volume plus"
-                    >
-                      <Text style={styles.stepperBtnText}>+</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-
-                {/* Row 3: Vibration */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Vibration"
-                  accessibilityValue={{ text: appSettingsState.vibrationEnabled ? 'On' : 'Off' }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Vibration</Text>
-                    <Text style={styles.settingValue}>
-                      {appSettingsState.vibrationEnabled ? 'On' : 'Off'}
-                    </Text>
-                  </View>
-                  <Switch
-                    value={appSettingsState.vibrationEnabled}
-                    onValueChange={(v) => {
-                      const next = setVibrationSetting(v);
-                      setAppSettingsState(next);
-                      controllerRef.current?.speakDirect(
-                        v ? 'Vibration started.' : 'Vibration stopped.',
-                        'NORMAL'
-                      );
-                    }}
-                    accessibilityLabel="Toggle vibration"
-                  />
-                </View>
-
-                {/* Row 4: Obstacle camera while navigating */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Obstacle camera while navigating"
-                  accessibilityValue={{ text: navObstacleMode ? 'On' : 'Off' }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Navigation camera</Text>
-                    <Text style={styles.settingValue}>{navObstacleMode ? 'On' : 'Off'}</Text>
-                  </View>
-                  <Switch
-                    value={navObstacleMode}
-                    onValueChange={setNavObstacleMode}
-                    accessibilityLabel="Toggle obstacle camera while navigating"
-                  />
-                </View>
-
-                {/* Row 4b: Hey Netra wake word */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Hey Netra"
-                  accessibilityValue={{ text: appSettingsState.wakeWordEnabled ? 'On' : 'Off' }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Hey Netra</Text>
-                    <Text style={[
-                      styles.settingValue,
-                      wakeEngineStatus === 'active' && { color: palette.gold },
-                    ]}>
-                      {wakeEngineStatus === 'active' ? 'Listening for Hey Netra' : 'Off'}
-                    </Text>
-                    <Text style={styles.settingNote}>
-                      Listens on the phone only while the app is open. Android shows a mic indicator.
-                    </Text>
-                  </View>
-                  <Switch
-                    value={appSettingsState.wakeWordEnabled}
-                    onValueChange={(v) => {
-                      const next = setWakeWordEnabled(v);
-                      setAppSettingsState(next);
-                      const ctrl = controllerRef.current;
-                      if (!ctrl) return;
-                      void ctrl.getWakeService().setEnabled(v).then(() => {
-                        const status = ctrl.getWakeService().getEngineStatus();
-                        setWakeEngineStatus(status);
-                        if (v) {
-                          if (status === 'active') {
-                            ctrl.speakDirect('Wake word on.', 'NORMAL');
-                          } else {
-                            setAppSettingsState(setWakeWordEnabled(false));
-                          }
-                        } else {
-                          ctrl.speakDirect('Wake word off.', 'NORMAL');
-                        }
-                      });
-                    }}
-                    accessibilityLabel="Toggle Hey Netra wake word"
-                  />
-                </View>
-
-                {/* Row 4c: Wake word sensitivity */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Wake word sensitivity"
-                  accessibilityValue={{ text: appSettingsState.wakeWordSensitivity }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Wake word sensitivity</Text>
-                    <Text style={styles.settingValue}>
-                      {appSettingsState.wakeWordSensitivity.charAt(0).toUpperCase() +
-                        appSettingsState.wakeWordSensitivity.slice(1)}
-                    </Text>
-                  </View>
-                  <View style={styles.stepperGroup}>
-                    {(['low', 'medium', 'high'] as WakeSensitivity[]).map((lvl) => (
-                      <TouchableOpacity
-                        key={lvl}
-                        style={[
-                          styles.stepperBtn,
-                          appSettingsState.wakeWordSensitivity === lvl && {
-                            backgroundColor: palette.gold,
-                          },
-                        ]}
-                        onPress={() => {
-                          const next = setWakeWordSensitivity(lvl);
-                          setAppSettingsState(next);
-                          controllerRef.current?.speakDirect(`Sensitivity ${lvl}.`, 'NORMAL');
-                        }}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Wake word sensitivity ${lvl}`}
-                      >
-                        <Text
-                          style={[
-                            styles.stepperBtnText,
-                            appSettingsState.wakeWordSensitivity === lvl && {
-                              color: palette.background,
-                            },
-                          ]}
-                        >
-                          {lvl[0].toUpperCase()}
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                </View>
-
-                {/* Row 4d: Listen while speaking */}
-                <View
-                  style={styles.settingItemRow}
-                  accessible={true}
-                  accessibilityLabel="Listen while speaking"
-                  accessibilityValue={{ text: appSettingsState.listenWhileSpeaking ? 'On' : 'Off' }}
-                >
-                  <View style={styles.settingRowInfo}>
-                    <Text style={styles.settingLabel}>Listen while speaking</Text>
-                    <Text style={styles.settingValue}>
-                      {appSettingsState.listenWhileSpeaking ? 'On' : 'Off'}
-                    </Text>
-                  </View>
-                  <Switch
-                    value={appSettingsState.listenWhileSpeaking}
-                    onValueChange={(v) => {
-                      const next = setListenWhileSpeaking(v);
-                      setAppSettingsState(next);
-                      controllerRef.current?.speakDirect(
-                        v ? 'Listen while speaking on.' : 'Listen while speaking off.',
-                        'NORMAL'
-                      );
-                    }}
-                    accessibilityLabel="Toggle listen while speaking"
-                  />
-                </View>
-
-                {/* Row 5: Emergency contact */}
-                <View
-                  style={styles.settingContactCard}
-                  accessible={true}
-                  accessibilityLabel="Emergency contact"
-                  accessibilityValue={{
-                    text: appSettingsState.sosContact
-                      ? `${appSettingsState.sosContact.name}, ${appSettingsState.sosContact.phone}`
-                      : 'Not set',
-                  }}
-                >
-                  <Text style={styles.settingLabel}>Emergency contact</Text>
-                  <Text style={styles.settingValue}>
-                    {appSettingsState.sosContact
-                      ? `${appSettingsState.sosContact.name} (${appSettingsState.sosContact.phone})`
-                      : 'Not set'}
-                  </Text>
-                  <View style={styles.settingBtnRow}>
-                    <TouchableOpacity
-                      style={styles.settingSmallBtn}
-                      onPress={() => {
-                        closeSettings();
-                        void runSetEmergencyContactVoice();
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Set emergency contact by voice"
-                    >
-                      <Text style={styles.settingSmallBtnText}>Set by voice</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.settingSmallBtn}
-                      onPress={() => setTypingContactOpen((v) => !v)}
-                      accessibilityRole="button"
-                      accessibilityLabel="Type emergency contact"
-                    >
-                      <Text style={styles.settingSmallBtnText}>Type</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {typingContactOpen ? (
-                    <View>
-                      <TextInput
-                        style={styles.inputField}
-                        value={contactNameInput}
-                        onChangeText={setContactNameInput}
-                        placeholder="Contact Name"
-                        placeholderTextColor={palette.secondaryText}
-                        accessibilityLabel="Emergency contact name"
-                      />
-                      <TextInput
-                        style={styles.inputField}
-                        value={contactPhoneInput}
-                        onChangeText={setContactPhoneInput}
-                        placeholder="Phone Number"
-                        placeholderTextColor={palette.secondaryText}
-                        keyboardType="phone-pad"
-                        accessibilityLabel="Emergency contact phone number"
-                      />
-                      <View style={styles.settingBtnRow}>
-                        <TouchableOpacity
-                          style={styles.settingSmallBtn}
-                          onPress={() => {
-                            const digits = contactPhoneInput.replace(/[^\d+]/g, '');
-                            if (digits.length < 7) {
-                              controllerRef.current?.speakDirect(
-                                'Enter a valid phone number.',
-                                'HIGH'
-                              );
-                              return;
-                            }
-                            const next = setSosContact({
-                              name: contactNameInput.trim() || 'Emergency Contact',
-                              phone: digits,
-                            });
-                            setAppSettingsState(next);
-                            setTypingContactOpen(false);
-                            controllerRef.current?.speakDirect('Emergency contact saved.', 'NORMAL');
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel="Save emergency contact"
-                        >
-                          <Text style={styles.settingSmallBtnText}>Save</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={styles.settingDangerBtn}
-                          onPress={() => {
-                            const next = setSosContact(null);
-                            setAppSettingsState(next);
-                            setContactNameInput('');
-                            setContactPhoneInput('');
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel="Clear emergency contact"
-                        >
-                          <Text style={styles.settingSmallBtnText}>Clear</Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                  ) : null}
-                </View>
-
-                {/* Row 6: Test SOS countdown (cancel only) */}
-                <TouchableOpacity
-                  style={styles.settingActionRow}
-                  onPress={() => {
-                    closeSettings();
-                    sosControllerRef.current?.startCountdown();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Test SOS countdown"
-                >
-                  <Text style={styles.settingLabel}>Test SOS countdown (cancel only)</Text>
-                </TouchableOpacity>
-
-                {__DEV__ && showDevMonitor ? (
-                  <TouchableOpacity
-                    style={[styles.settingDangerBtn, { minHeight: 72, marginBottom: 12 }]}
-                    onPress={() => setForceTestCrash(true)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Trigger test error"
-                  >
-                    <Text style={styles.settingSmallBtnText}>Trigger Test Error</Text>
-                  </TouchableOpacity>
-                ) : null}
-
-                <TouchableOpacity
-                  style={styles.modalCloseButton}
-                  onPress={closeSettings}
-                  accessibilityRole="button"
-                  accessibilityLabel="Back to Home"
-                >
-                  <Text style={styles.modalCloseText}>Back</Text>
-                </TouchableOpacity>
-              </ScrollView>
-            </View>
+          <Modal
+            visible={settingsOpen}
+            animationType={reduceMotion ? 'none' : 'slide'}
+            onRequestClose={closeSettings}
+          >
+            <SettingsScreen
+              theme={activeTheme}
+              themeKey={themeKey}
+              reduceMotion={reduceMotion}
+              settings={appSettingsState}
+              navCameraEnabled={navObstacleMode}
+              wakeEngineStatus={wakeEngineStatus}
+              onClose={closeSettings}
+              onSpeechSlower={() => {
+                const s = adjustSpeechRate('slower');
+                setAppSettingsState(s);
+                controllerRef.current?.speakDirect('Speech slower.', 'NORMAL');
+              }}
+              onSpeechFaster={() => {
+                const s = adjustSpeechRate('faster');
+                setAppSettingsState(s);
+                controllerRef.current?.speakDirect('Speech faster.', 'NORMAL');
+              }}
+              onVolumeDown={() => {
+                const s = adjustSpeechVolume('softer');
+                setAppSettingsState(s);
+                controllerRef.current?.setSpeechVolume(s.speechVolume);
+                controllerRef.current?.speakDirect('Speech softer.', 'NORMAL');
+              }}
+              onVolumeUp={() => {
+                const s = adjustSpeechVolume('louder');
+                setAppSettingsState(s);
+                controllerRef.current?.setSpeechVolume(s.speechVolume);
+                controllerRef.current?.speakDirect('Speech louder.', 'NORMAL');
+              }}
+              onToggleVibration={(v) => {
+                const next = setVibrationSetting(v);
+                setAppSettingsState(next);
+                controllerRef.current?.speakDirect(
+                  v ? 'Vibration started.' : 'Vibration stopped.',
+                  'NORMAL'
+                );
+              }}
+              onToggleWakeWord={(v) => {
+                const next = setWakeWordEnabled(v);
+                setAppSettingsState(next);
+                const ctrl = controllerRef.current;
+                if (!ctrl) return;
+                void ctrl.getWakeService().setEnabled(v).then(() => {
+                  const status = ctrl.getWakeService().getEngineStatus();
+                  setWakeEngineStatus(status);
+                  if (v) {
+                    if (status === 'active') {
+                      ctrl.speakDirect('Wake word on.', 'NORMAL');
+                    } else {
+                      setAppSettingsState(setWakeWordEnabled(false));
+                    }
+                  } else {
+                    ctrl.speakDirect('Wake word off.', 'NORMAL');
+                  }
+                });
+              }}
+              onChangeWakeSensitivity={(lvl) => {
+                const next = setWakeWordSensitivity(lvl);
+                setAppSettingsState(next);
+                controllerRef.current?.speakDirect(`Sensitivity ${lvl}.`, 'NORMAL');
+              }}
+              onToggleListenWhileSpeaking={(v) => {
+                const next = setListenWhileSpeaking(v);
+                setAppSettingsState(next);
+                controllerRef.current?.speakDirect(
+                  v ? 'Listen while speaking on.' : 'Listen while speaking off.',
+                  'NORMAL'
+                );
+              }}
+              onToggleOnlineQuestions={(v) => {
+                const next = saveAppSettings({
+                  onlineQuestionsEnabled: v,
+                  onlineQuestionsConsentShown: true,
+                });
+                setAppSettingsState(next);
+                controllerRef.current?.speakDirect(
+                  v ? 'Online questions are on.' : 'Online questions are off.',
+                  'NORMAL'
+                );
+              }}
+              onToggleNavCamera={(value) => {
+                setNavObstacleMode(value);
+                setNavCameraEnabled(value);
+              }}
+              onSelectTheme={(key) => {
+                setThemeKey(key);
+                const next = setTheme(key);
+                setAppSettingsState(next);
+              }}
+              onToggleReduceMotion={(v) => {
+                setReduceMotionState(v);
+                const next = setReduceMotion(v);
+                setAppSettingsState(next);
+              }}
+              onSetContactByVoice={() => {
+                closeSettings();
+                void runSetEmergencyContactVoice();
+              }}
+              onSaveContact={(name, phone) => {
+                const digits = phone.replace(/[^\d+]/g, '');
+                if (digits.length < 7) {
+                  controllerRef.current?.speakDirect('Enter a valid phone number.', 'HIGH');
+                  return;
+                }
+                const next = setSosContact({
+                  name: name.trim() || 'Emergency Contact',
+                  phone: digits,
+                });
+                setAppSettingsState(next);
+                controllerRef.current?.speakDirect('Emergency contact saved.', 'NORMAL');
+              }}
+              onClearContact={() => {
+                const next = setSosContact(null);
+                setAppSettingsState(next);
+              }}
+              onTestSosCountdown={() => {
+                closeSettings();
+                sosControllerRef.current?.startCountdown();
+              }}
+              onTabDetect={() => {
+                closeSettings();
+                triggerCommand('detect objects');
+              }}
+              onTabRead={() => {
+                closeSettings();
+                triggerCommand('read text');
+              }}
+              onTabCurrency={() => {
+                closeSettings();
+                triggerCommand('check currency');
+              }}
+              onTabNavigate={() => {
+                closeSettings();
+                openNavigation(null);
+              }}
+            />
           </Modal>
         </SafeAreaView>
       )}
@@ -1154,10 +907,10 @@ export default function App() {
         style={
           navSession.active
             ? navStreaming
-              ? [styles.navFloatingCameraHost, { width: navCamW, height: navCamH }]
+              ? [styles.navFloatingCameraHost, { top: (StatusBar.currentHeight ?? 28) + 78, width: navCamW, height: navCamH }]
               : styles.navHiddenCameraHost
             : homeCameraExpanded
-              ? [styles.homeFloatingCameraHost, { height: homeCamH }]
+              ? [styles.homeFloatingCameraHost, { top: homeCamTop, height: homeCamH }]
               : styles.navHiddenCameraHost
         }
       >
@@ -1171,7 +924,87 @@ export default function App() {
         ) : null}
       </View>
 
-      {/* Full-screen tap-to-cancel overlay during 5s SOS countdown */}
+      {homeCameraExpanded && !navSession.active ? (
+        <CameraCardHud
+          theme={activeTheme}
+          feature={activeCameraFeature ?? 'detect'}
+          top={homeCamTop}
+          height={homeCamH}
+          lastSpoken={lastSpoken}
+          reduceMotion={reduceMotion}
+          vibrationEnabled={appSettingsState.vibrationEnabled}
+          onStop={() => {
+            if (homeStreaming) {
+              handleMicPress();
+            } else {
+              setHomeCameraPreOpen(false);
+              void controllerRef.current?.runTranscript('stop', 'en-IN');
+            }
+          }}
+          onReplay={() => {
+            controllerRef.current?.speakDirect(lastSpoken, 'NORMAL');
+          }}
+        />
+      ) : null}
+
+      {/* First-run caution (shown once until accepted) */}
+      <Modal
+        visible={cautionVisible}
+        transparent={false}
+        animationType={reduceMotion ? 'none' : 'fade'}
+      >
+        <SafeAreaView style={[styles.cautionRoot, { backgroundColor: activeTheme.background }]}>
+          <View style={styles.cautionBody}>
+            <View
+              style={[
+                styles.cautionIconCircle,
+                {
+                  backgroundColor: activeTheme.surfaceHigh,
+                  borderColor: activeTheme.useBorderElevation ? activeTheme.borderElevation : 'transparent',
+                  borderWidth: activeTheme.useBorderElevation ? 2 : 0,
+                },
+              ]}
+              accessibilityElementsHidden
+            >
+              <Text style={[styles.cautionIconText, { color: activeTheme.primary }]}>!</Text>
+            </View>
+            <Text
+              style={[styles.cautionTitle, { color: activeTheme.onSurface }]}
+              accessibilityRole="header"
+            >
+              Before you start
+            </Text>
+            <Text style={[styles.cautionText, { color: activeTheme.onSurfaceVariant }]}>
+              {SAFETY_DISCLAIMER}
+            </Text>
+          </View>
+          <View style={styles.cautionFooter}>
+            <TouchableOpacity
+              style={[
+                styles.cautionBtn,
+                { backgroundColor: activeTheme.primary },
+              ]}
+              onPress={() => {
+                if (appSettingsState.vibrationEnabled) Vibration.vibrate(30);
+                const updated = markFirstRunDisclaimerShown();
+                setAppSettingsState(updated);
+                setCautionVisible(false);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="I understand"
+            >
+              <Text style={[styles.cautionBtnText, { color: activeTheme.onPrimary }]}>
+                I understand
+              </Text>
+            </TouchableOpacity>
+            <Text style={[styles.cautionHint, { color: activeTheme.onSurfaceVariant }]}>
+              Or say: I understand
+            </Text>
+          </View>
+        </SafeAreaView>
+      </Modal>
+
+      {/* Full-screen red-tinted overlay during 5s SOS countdown */}
       {sosSecondsLeft !== null ? (
         <Pressable
           style={styles.sosOverlay}
@@ -1180,10 +1013,26 @@ export default function App() {
             sosControllerRef.current?.cancel('screen_tap');
           }}
           accessibilityRole="button"
-          accessibilityLabel={`Sending emergency alert in ${sosSecondsLeft} seconds. Tap anywhere to cancel`}
+          accessibilityLabel={`Sending an emergency alert in ${sosSecondsLeft} seconds. Press anywhere to cancel`}
         >
-          <Text style={styles.sosOverlayTitle}>SOS in {sosSecondsLeft}s</Text>
-          <Text style={styles.sosOverlaySub}>Tap anywhere or say Stop to cancel</Text>
+          <View style={styles.sosCenter}>
+            <Text style={styles.sosBigNumber}>{sosSecondsLeft}</Text>
+            <Text style={styles.sosOverlaySub}>
+              Sending an emergency alert in {sosSecondsLeft}{' '}
+              {sosSecondsLeft === 1 ? 'second' : 'seconds'}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.sosCancelBtn}
+            onPress={() => {
+              Vibration.vibrate(40);
+              sosControllerRef.current?.cancel('screen_tap');
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Cancel emergency alert"
+          >
+            <Text style={styles.sosCancelText}>Cancel</Text>
+          </TouchableOpacity>
         </Pressable>
       ) : null}
     </View>
@@ -1203,22 +1052,19 @@ const styles = StyleSheet.create({
   },
   homeFloatingCameraHost: {
     position: 'absolute',
-    top: 112,
-    left: 14,
-    right: 14,
-    borderRadius: 14,
+    left: 20,
+    right: 20,
+    borderRadius: 32,
     overflow: 'hidden',
-    borderWidth: 2,
-    borderColor: palette.gold,
+    backgroundColor: '#0F172A',
   },
   navFloatingCameraHost: {
     position: 'absolute',
-    top: 40,
-    right: 8,
-    borderRadius: 12,
+    right: 16,
+    borderRadius: 20,
     overflow: 'hidden',
-    borderWidth: 2,
-    borderColor: palette.success,
+    borderWidth: 2.5,
+    borderColor: '#1F8A3D',
   },
   navCamBadge: {
     position: 'absolute',
@@ -1246,88 +1092,9 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: palette.background,
-    paddingHorizontal: 14,
-    paddingTop: 6,
-    paddingBottom: 8,
-  },
-  topRow: {
-    minHeight: 68,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-    gap: 10,
-  },
-  statusContainer: {
-    flex: 1,
-    paddingVertical: 4,
-  },
-  settingsGearButton: {
-    minWidth: 72,
-    minHeight: 64,
-    backgroundColor: palette.card,
-    borderRadius: 12,
-    borderWidth: 2,
-    borderColor: palette.gold,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  settingsGearIcon: {
-    fontSize: 20,
-    color: palette.gold,
-  },
-  settingsGearText: {
-    color: palette.gold,
-    fontSize: 12,
-    fontWeight: '800',
-    marginTop: 2,
-  },
-  statusText: {
-    color: palette.gold,
-    fontSize: 28,
-    fontWeight: '800',
-  },
-  cameraWrapper: {
-    borderRadius: 14,
-    overflow: 'hidden',
-    borderWidth: 2,
-    borderColor: palette.gold,
-    backgroundColor: palette.background,
-    marginBottom: 10,
   },
   cameraArea: {
     flex: 1,
-  },
-  lastSpokenCard: {
-    flex: 1,
-    backgroundColor: palette.card,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: palette.gold,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginBottom: 10,
-    justifyContent: 'center',
-  },
-  lastSpokenCardExpanded: {
-    paddingVertical: 18,
-  },
-  lastSpokenLabel: {
-    color: palette.gold,
-    fontSize: 13,
-    fontWeight: '800',
-    marginBottom: 6,
-  },
-  lastSpokenText: {
-    color: palette.text,
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  lastSpokenTextExpanded: {
-    fontSize: 28,
-    lineHeight: 36,
   },
   diagErrorBox: {
     marginBottom: 6,
@@ -1343,210 +1110,59 @@ const styles = StyleSheet.create({
     fontFamily: 'monospace',
     textAlign: 'center',
   },
-  bottomControls: {
-    height: 296,
+  cautionRoot: {
+    flex: 1,
+    paddingHorizontal: 24,
+    paddingVertical: 28,
     justifyContent: 'space-between',
   },
-  quickRow: {
-    flexDirection: 'row',
-    gap: 8,
-    height: 74,
-  },
-  quickButton: {
+  cautionBody: {
     flex: 1,
-    minHeight: 72,
-    backgroundColor: palette.card,
-    borderRadius: 12,
-    borderWidth: 2,
-    borderColor: palette.gold,
     justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: 4,
   },
-  quickButtonText: {
-    color: palette.text,
-    fontSize: 15,
+  cautionIconCircle: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 24,
+  },
+  cautionIconText: {
+    fontSize: 38,
     fontWeight: '800',
+  },
+  cautionTitle: {
+    fontSize: 34,
+    fontWeight: '700',
     textAlign: 'center',
+    marginBottom: 16,
   },
-  navQuickButton: {
-    backgroundColor: palette.gold,
+  cautionText: {
+    fontSize: 22,
+    fontWeight: '500',
+    textAlign: 'center',
+    lineHeight: 32,
   },
-  navQuickButtonText: {
-    color: palette.background,
-  },
-  micArea: {
-    flex: 1,
-    justifyContent: 'center',
+  cautionFooter: {
     alignItems: 'center',
-    paddingTop: 8,
+    gap: 12,
   },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(11, 22, 48, 0.92)',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  modalCard: {
-    backgroundColor: palette.card,
-    borderRadius: 16,
-    borderWidth: 2,
-    borderColor: palette.gold,
-    padding: 20,
-  },
-  modalTitle: {
-    color: palette.gold,
-    fontSize: 24,
-    fontWeight: '800',
-    marginBottom: 12,
-  },
-  disclaimerText: {
-    color: palette.text,
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 18,
-  },
-  settingRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  settingLabel: {
-    color: palette.text,
-    fontSize: 16,
-    fontWeight: '700',
-    flex: 1,
-    marginRight: 12,
-  },
-  modalCloseButton: {
+  cautionBtn: {
+    width: '100%',
     minHeight: 72,
-    backgroundColor: palette.gold,
-    borderRadius: 12,
-    justifyContent: 'center',
+    borderRadius: 36,
     alignItems: 'center',
-    marginTop: 6,
+    justifyContent: 'center',
   },
-  modalCloseText: {
-    color: palette.background,
+  cautionBtnText: {
     fontSize: 20,
-    fontWeight: '800',
+    fontWeight: '700',
   },
-  settingItemRow: {
-    minHeight: 72,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: palette.background,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: palette.gold,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginBottom: 10,
-  },
-  settingRowInfo: {
-    flex: 1,
-    marginRight: 10,
-  },
-  settingValue: {
-    color: palette.gold,
-    fontSize: 16,
-    fontWeight: '800',
-    marginTop: 2,
-  },
-  settingNote: {
-    color: palette.secondaryText,
-    fontSize: 13,
-    marginTop: 4,
-    lineHeight: 18,
-  },
-  stepperGroup: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  stepperBtn: {
-    minWidth: 56,
-    minHeight: 56,
-    backgroundColor: palette.card,
-    borderWidth: 2,
-    borderColor: palette.gold,
-    borderRadius: 10,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  stepperBtnText: {
-    color: palette.gold,
-    fontSize: 24,
-    fontWeight: '900',
-  },
-  settingContactCard: {
-    minHeight: 72,
-    backgroundColor: palette.background,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: palette.gold,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    marginBottom: 10,
-  },
-  settingActionRow: {
-    minHeight: 72,
-    backgroundColor: palette.background,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: palette.gold,
-    paddingHorizontal: 14,
-    justifyContent: 'center',
-    marginBottom: 10,
-  },
-  sectionLabel: {
-    color: palette.gold,
-    fontSize: 15,
-    fontWeight: '800',
-    marginTop: 8,
-    marginBottom: 6,
-  },
-  settingBtnRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 12,
-  },
-  settingSmallBtn: {
-    flex: 1,
-    minHeight: 48,
-    backgroundColor: palette.background,
-    borderWidth: 1,
-    borderColor: palette.gold,
-    borderRadius: 10,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 8,
-  },
-  settingDangerBtn: {
-    flex: 1,
-    minHeight: 48,
-    backgroundColor: palette.danger,
-    borderRadius: 10,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 8,
-  },
-  settingSmallBtnText: {
-    color: palette.text,
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  inputField: {
-    backgroundColor: palette.background,
-    color: palette.text,
-    borderWidth: 1,
-    borderColor: palette.gold,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 16,
-    marginBottom: 8,
+  cautionHint: {
+    fontSize: 17,
+    fontWeight: '500',
   },
   sosOverlay: {
     position: 'absolute',
@@ -1554,21 +1170,43 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: 'rgba(239, 68, 68, 0.94)',
+    zIndex: 50,
+    backgroundColor: 'rgba(185, 28, 28, 0.96)',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+    paddingVertical: 48,
+  },
+  sosCenter: {
+    flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 24,
   },
-  sosOverlayTitle: {
-    color: palette.text,
-    fontSize: 44,
+  sosBigNumber: {
+    color: '#FFFFFF',
+    fontSize: 96,
     fontWeight: '900',
-    marginBottom: 12,
+    lineHeight: 108,
+    marginBottom: 16,
   },
   sosOverlaySub: {
-    color: palette.text,
+    color: '#FFFFFF',
     fontSize: 22,
     fontWeight: '700',
     textAlign: 'center',
+    lineHeight: 30,
+  },
+  sosCancelBtn: {
+    width: '100%',
+    minHeight: 72,
+    borderRadius: 36,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sosCancelText: {
+    color: '#B91C1C',
+    fontSize: 22,
+    fontWeight: '800',
   },
 });

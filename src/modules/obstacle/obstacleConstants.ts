@@ -98,7 +98,7 @@ export const ADVICE_FLIP_FRAMES = 3;
 export const OPPOSITE_ADVICE_COOLDOWN_MS = 6000;
 
 /** Minimum interval between normal guidance sentences (ms). */
-export const WALK_THROTTLE_MS = 2500;
+export const WALK_THROTTLE_MS = 3000;
 
 /** Minimum interval between critical escalation guidance sentences (ms). */
 export const CRITICAL_THROTTLE_MS = 1500;
@@ -109,8 +109,8 @@ export const CLEAR_REPEAT_MS = 10000;
 /** Drop identical guidance sentences within this window (ms). */
 export const DUPLICATE_SUPPRESS_MS = 6000;
 
-/** Drop guidance sentences older than 1.5s. */
-export const GUIDANCE_STALE_DROP_MS = 1500;
+/** Drop guidance sentences older than 1.0s when their turn comes. */
+export const GUIDANCE_STALE_DROP_MS = 1000;
 
 /** All lane scores must be below 0.15 for "Path looks clear ahead." */
 export const CLEAR_LANE_SCORE_MAX = 0.15;

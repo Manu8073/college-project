@@ -249,6 +249,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
   // Frame stats
   let lastFrameAt = 0;
   let lastStatsLogAt = 0;
+  let lastRelFpsLogAt = 0;
   let frameCount = 0;
   let savedDebugCount = 0;
   let firstFrameLogged = false;
@@ -315,6 +316,10 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
     vibrateForGuidance(guide);
     const pri = guide.isStop || guide.primaryDistance === 'very close' ? 'CRITICAL' : 'HIGH';
     const subPriority = guide.isStop ? 4 : guide.hasPersonOrAnimal ? 3 : 2;
+    const mode = navWalkMode ? 'navigation' : 'detect';
+    const group = guide.primaryDistance !== null || guide.isStop ? 'hazard' : 'everyday';
+    console.log(`[REL] ALERT_LATENCY ms=${lagMs} mode=${mode}`);
+    console.log(`[REL] ALERT_SPOKEN group=${group} latency_ms=${lagMs} mode=${mode}`);
     speakCue?.(guide.sentence, pri, {
       subPriority,
       rate: ALERT_TTS_RATE,
@@ -494,6 +499,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
         largeSurfaceState.clear();
         lastFrameAt = 0;
         lastStatsLogAt = 0;
+        lastRelFpsLogAt = 0;
         frameCount = 0;
         savedDebugCount = 0;
         firstFrameLogged = false;
@@ -633,12 +639,14 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
               fps,
               t1
             );
-            notifyObstacleOverlay({
-              detections: confirmed,
-              frameWidth: payload.frameWidth,
-              frameHeight: payload.frameHeight,
-              laneResult,
-            });
+            const emitOverlay = () => {
+              notifyObstacleOverlay({
+                detections: confirmed,
+                frameWidth: payload.frameWidth,
+                frameHeight: payload.frameHeight,
+                laneResult,
+              });
+            };
 
             if (navWalkMode) {
               speakUnifiedGuidance(
@@ -650,6 +658,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                 t1,
                 ctx.speakCue
               );
+              emitOverlay();
               return;
             }
 
@@ -662,6 +671,12 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                 laneResult.isStop ? 'CRITICAL' : 'HIGH',
                 { subPriority: 1, rate: ALERT_TTS_RATE }
               );
+            }
+
+            // ── Release-safe FPS log every 5s ───────────────────────────────
+            if (lastRelFpsLogAt === 0 || t1 - lastRelFpsLogAt >= 5000) {
+              lastRelFpsLogAt = t1;
+              console.log(`[REL] OBS_FPS fps=${fps.toFixed(1)} ms=${totalMs.toFixed(0)}`);
             }
 
             // ── Heartbeat log every 2s (DEV only) ────────────────────────────
@@ -727,6 +742,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                   bestLowConfMatch = best;
                 }
               }
+              emitOverlay();
               return; // never announce other hazards or everyday items during find mode
             }
 
@@ -740,6 +756,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                   whatAroundSeen.set(key, det);
                 }
               }
+              emitOverlay();
               return; // no per-frame alerts in this mode
             }
 
@@ -749,6 +766,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
               lastHazardAlertAt = t1;
               logObs('ALERT "Path looks clear"');
               ctx.speakCue?.('Path looks clear');
+              emitOverlay();
               return;
             }
             pathClearPending = false;
@@ -770,6 +788,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
             );
             if (guidanceResult.spoke && guidanceResult.hasHazard) {
               lastHazardAlertAt = t1;
+              emitOverlay();
               return; // hazard guidance spoke — skip everyday this frame
             }
 
@@ -806,6 +825,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                 lastEverydayAnnounceAt = t1;
                 const msg = formatObstacleAlert(det);
                 logObs(`ALERT everyday "${msg}"`);
+                console.log(`[REL] ALERT_SPOKEN group=everyday latency_ms=${everydayLagMs} mode=detect`);
                 ctx.speakCue?.(msg, 'NORMAL', { rate: ALERT_TTS_RATE });
                 break; // max 1 new everyday item per interval
               } else if (prev) {
@@ -813,6 +833,7 @@ export function createObstacleModule(options: ObstacleModuleOptions = {}): Featu
                 prev.lastSeenAt = t1;
               }
             }
+            emitOverlay();
           },
           (reason = 'user_stop') => {
             stopScan(reason, ctx.speakCue);

@@ -20,6 +20,7 @@ const ttsListeners: Record<string, Array<(...args: unknown[]) => void>> = {};
 
 jest.mock('../src/ui/feedback', () => ({
   playBeepAndHaptic: jest.fn(async () => {}),
+  playNavStartCue: jest.fn(async () => {}),
 }));
 
 jest.mock('expo-speech-recognition', () => ({

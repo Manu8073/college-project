@@ -1,3 +1,8 @@
+jest.mock('expo-image-manipulator', () => ({
+  SaveFormat: { JPEG: 'jpeg' },
+  manipulateAsync: jest.fn(),
+}));
+
 jest.mock('../src/core/CameraService', () => ({
   cameraService: {
     release: jest.fn(),

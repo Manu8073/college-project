@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Dimensions,
   FlatList,
   StyleSheet,
   Text,
@@ -36,12 +35,16 @@ import {
 } from '../services/map/RoutingService';
 import { SpeechQueueManager } from '../services/voice/SpeechQueueManager';
 import { parseVoiceUtterance } from '../services/voice/VoiceCommandParser';
+import {
+  resolveChoiceWithRetry,
+  resolveYesNoWithRetry,
+} from '../services/voice/navigationVoiceChoice';
 import { AccessibleMap } from '../components/AccessibleMap';
 import { DownloadStatusBanner } from '../components/DownloadStatusBanner';
-import { SharedSosSlot } from '../components/SharedSosSlot';
 import { HapticFeedbackService } from '../services/feedback/HapticFeedbackService';
 import { RouteTracker } from '../services/navigation/RouteTracker';
-import { palette } from '../../../ui/colors';
+import { MicOrb } from '../../../ui/MicOrb';
+import { useTheme } from '../../../ui/theme';
 
 /**
  * Accessible primary screen for the Navigation Module.
@@ -49,8 +52,8 @@ import { palette } from '../../../ui/colors';
  * & command recognition while keeping all Karwar routing & guidance 100% offline.
  */
 export function NavigationScreen({
-  sosService,
-  renderGlobalSosButton,
+  sosService: _sosService,
+  renderGlobalSosButton: _renderGlobalSosButton,
   voiceHandoff,
   renderCameraSlot,
   obstacleMode = true,
@@ -58,12 +61,24 @@ export function NavigationScreen({
   listenCandidates,
   cancelListen,
   recreateRecognizer,
+  getLastNavListenMeta,
+  resumeWakeAfterNavFlow,
+  setPendingNavQuestion,
+  clearPendingNavQuestion,
+  listenForPendingNavQuestion,
+  hasPendingNavQuestion,
+  onMicButtonPress,
   onStartObstacleScan,
   onStopObstacleScan,
   onReadTextDuringNav,
   onStatusChange,
   onNavigationEnd,
+  theme,
+  reduceMotion = false,
+  vibrationEnabled = true,
 }: NavigationModuleProps) {
+  const fallbackTheme = useTheme();
+  const t = theme ?? fallbackTheme;
   const [status, setStatus] = useState<NavigationStatus>('idle');
   const [permissions, setPermissions] = useState<ModulePermissionsState>({
     location: false,
@@ -85,6 +100,7 @@ export function NavigationScreen({
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<DestinationPlace[]>([]);
+  const [choicePageOffset, setChoicePageOffset] = useState(0);
   const [searchError, setSearchError] = useState<string | null>(null);
 
   const [destination, setDestination] = useState<DestinationPlace | null>(null);
@@ -112,6 +128,8 @@ export function NavigationScreen({
   const handoffHandledRef = useRef(false);
   const voiceFlowLockRef = useRef(false);
   const confirmChoiceRef = useRef<'yes' | 'no' | null>(null);
+  const listChoiceRef = useRef<DestinationPlace | null>(null);
+  const hazardInterruptedRef = useRef(false);
   const isMountedRef = useRef(true);
   const cancelListenRef = useRef(cancelListen);
   cancelListenRef.current = cancelListen;
@@ -126,6 +144,9 @@ export function NavigationScreen({
     ) => {
       if (!isMountedRef.current) {
         return;
+      }
+      if (priority === 'critical' && voiceFlowLockRef.current) {
+        hazardInterruptedRef.current = true;
       }
       setInstructionText(text);
       SpeechQueueManager.speak(text, priority);
@@ -199,7 +220,7 @@ export function NavigationScreen({
         if (!routeRef.current && !voiceFlowLockRef.current) {
           const msg = isGpsAccuracyWeak(coord)
             ? 'GPS accuracy is weak. Move to an open area if possible.'
-            : 'GPS ready. Tap Start or Voice to choose a destination.';
+            : 'GPS ready. Say where you want to go.';
           setInstructionText(msg);
         }
       })
@@ -440,17 +461,23 @@ export function NavigationScreen({
   );
 
   const listenOnceWithRetry = useCallback(
-    async (timeoutMs: number): Promise<string> => {
+    async (
+      timeoutMs: number,
+      skipBeep = false,
+      options?: { suppressWakeRestart?: boolean; cueMode?: 'beep' | 'nav' | 'none' },
+    ): Promise<{ text: string; instantEnd: boolean }> => {
       if (!listenOnce) {
         console.log('[NAV] STT_FAILED reason=no_listen_callback');
-        return '';
+        return { text: '', instantEnd: true };
       }
 
       const runAttempt = async (retry: boolean): Promise<{ text: string; elapsed: number }> => {
         console.log(`[NAV] LISTEN_START timeoutMs=${timeoutMs} retry=${retry}`);
         const t0 = Date.now();
-        const text = await listenOnce(timeoutMs);
-        const elapsed = Date.now() - t0;
+        const text = await listenOnce(timeoutMs, skipBeep, options);
+        const wallElapsed = Date.now() - t0;
+        const meta = getLastNavListenMeta?.();
+        const elapsed = meta && meta.elapsed > 0 ? meta.elapsed : wallElapsed;
         if (text.trim().length > 0) {
           console.log(`[NAV] LISTEN_RESULT ms=${elapsed} text="${text}"`);
         } else {
@@ -460,32 +487,80 @@ export function NavigationScreen({
       };
 
       const first = await runAttempt(false);
-      if (first.text.trim().length > 0 || confirmChoiceRef.current !== null) {
-        return first.text;
+      if (confirmChoiceRef.current !== null || listChoiceRef.current !== null) {
+        return { text: '', instantEnd: false };
+      }
+      if (first.text.trim().length > 0) {
+        return { text: first.text, instantEnd: false };
       }
 
       if (first.elapsed < 1500) {
         console.log(`[NAV] STT_FAILED reason=early_empty ms=${first.elapsed}`);
         await recreateRecognizer?.();
-        if (confirmChoiceRef.current !== null) {
-          return '';
+        if (confirmChoiceRef.current !== null || listChoiceRef.current !== null) {
+          return { text: '', instantEnd: false };
         }
         const second = await runAttempt(true);
-        return second.text;
+        return {
+          text: second.text,
+          instantEnd: !second.text.trim() && second.elapsed < 1500,
+        };
       }
 
-      return '';
+      return { text: '', instantEnd: false };
     },
-    [listenOnce, recreateRecognizer],
+    [listenOnce, recreateRecognizer, getLastNavListenMeta],
   );
+
+  const speakQuestionWithHazardResume = useCallback(async (question: string) => {
+    hazardInterruptedRef.current = false;
+    setInstructionText(question);
+    await SpeechQueueManager.speak(question, 'normal');
+    if (
+      isMountedRef.current &&
+      hazardInterruptedRef.current &&
+      confirmChoiceRef.current === null &&
+      listChoiceRef.current === null
+    ) {
+      hazardInterruptedRef.current = false;
+      setInstructionText(question);
+      await SpeechQueueManager.speak(question, 'normal');
+    }
+  }, []);
 
   const handleConfirmButton = useCallback(
     (choice: 'yes' | 'no') => {
       Vibration.vibrate(40);
       confirmChoiceRef.current = choice;
+      clearPendingNavQuestion?.('button');
       void cancelListen?.();
+      if (!voiceFlowLockRef.current) {
+        const place = pendingConfirmPlace;
+        setPendingConfirmPlace(null);
+        console.log('[NAV] CONFIRM result=button');
+        if (choice === 'yes' && place) {
+          void startRouteToDestination(place);
+        } else {
+          setStatus('idle');
+          announce('Destination cancelled. Say navigate to choose another place.', 'normal');
+        }
+      }
     },
-    [cancelListen],
+    [announce, cancelListen, clearPendingNavQuestion, pendingConfirmPlace, startRouteToDestination],
+  );
+
+  const handleSelectDestinationButton = useCallback(
+    (place: DestinationPlace) => {
+      Vibration.vibrate(40);
+      listChoiceRef.current = place;
+      clearPendingNavQuestion?.('button');
+      void cancelListen?.();
+      if (!voiceFlowLockRef.current) {
+        console.log('[NAV] CHOICE result=button');
+        void startRouteToDestination(place);
+      }
+    },
+    [cancelListen, clearPendingNavQuestion, startRouteToDestination],
   );
 
   const runVoiceDestinationFlow = useCallback(async (initialQuery?: string) => {
@@ -531,7 +606,7 @@ export function NavigationScreen({
       if (candidates.length === 0) {
         setStatus('idle');
         announce(
-          'I could not hear you. Tap the big mic or the Yes / No buttons.',
+          'I could not hear you. Say navigate to try again.',
           'normal',
         );
         return;
@@ -586,20 +661,86 @@ export function NavigationScreen({
         queryLower.includes(firstLower);
 
       if (matches.length >= 2 && !isStrongMatch) {
-        setSearchResults(matches);
-        setIsSearchOpen(true);
-        setStatus('idle');
-        announce(
-          `I heard ${matchedQuery} and found multiple places: ${matches[0].name}, or ${matches[1].name}. Please select one or say the full name.`,
-          'normal',
+        const sortedMatches = [...matches].sort(
+          (a, b) => (a.distanceMeters ?? Infinity) - (b.distanceMeters ?? Infinity),
         );
-        return;
+        setSearchResults(sortedMatches);
+        setChoicePageOffset(0);
+        setIsSearchOpen(true);
+        listChoiceRef.current = null;
+
+        let choiceOutcome;
+        try {
+          choiceOutcome = await resolveChoiceWithRetry({
+            matches: sortedMatches,
+            speak: speakQuestionWithHazardResume,
+            listen: async () => {
+              setIsListeningVoice(true);
+              let text = '';
+              if (setPendingNavQuestion && listenForPendingNavQuestion) {
+                text = await new Promise<string>((resolve) => {
+                  let settled = false;
+                  const finish = (val: string) => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(val);
+                  };
+                  setPendingNavQuestion('choice', finish, () => finish(''));
+                  void listenForPendingNavQuestion('choice', 10000).then(finish);
+                });
+              } else {
+                const res = await listenOnceWithRetry(10000, true, {
+                  suppressWakeRestart: true,
+                  cueMode: 'nav',
+                });
+                text = res.text;
+              }
+              setIsListeningVoice(false);
+              return text;
+            },
+            getButtonChoice: () => listChoiceRef.current,
+            onPageChange: (offset) => setChoicePageOffset(offset),
+            isMounted: () => isMountedRef.current,
+          });
+        } finally {
+          clearPendingNavQuestion?.('done');
+          resumeWakeAfterNavFlow?.();
+        }
+
+        if (choiceOutcome.outcome === 'unmounted') return;
+        if (choiceOutcome.outcome === 'none') {
+          console.log('[NAV] CHOICE result=none');
+          setIsSearchOpen(false);
+          voiceFlowLockRef.current = false;
+          await runVoiceDestinationFlow();
+          return;
+        }
+        if (choiceOutcome.outcome === 'unclear') {
+          console.log('[NAV] CHOICE result=unclear');
+          setStatus('idle');
+          return;
+        }
+
+        console.log(`[NAV] CHOICE result=${choiceOutcome.source}`);
+        setIsSearchOpen(false);
+        if (choiceOutcome.source === 'name' && choiceOutcome.isWeak) {
+          matches[0] = choiceOutcome.place;
+        } else {
+          if (choiceOutcome.source !== 'button') {
+            await SpeechQueueManager.speak(
+              `${choiceOutcome.place.name}. Starting navigation.`,
+              'normal',
+            );
+          }
+          await startRouteToDestination(choiceOutcome.place);
+          return;
+        }
       }
 
       const topMatch = matches[0];
       // Skip confirmation when user said "navigate to <place>" and top match is exact/strong
       if (hasInitialQuery && isStrongMatch) {
-        console.log(`[NAV] CONFIRM result=exact_match place="${topMatch.name}"`);
+        console.log('[NAV] CONFIRM result=exact_match');
         await startRouteToDestination(topMatch);
         return;
       }
@@ -608,78 +749,69 @@ export function NavigationScreen({
       confirmChoiceRef.current = null;
       setPendingConfirmPlace(topMatch);
       setStatus('confirming_destination');
-      const confirmPrompt = `I heard ${matchedQuery}. You selected ${topMatch.name}. Should I start navigation?`;
-      setInstructionText(confirmPrompt);
-      await SpeechQueueManager.speak(confirmPrompt, 'normal');
 
-      if (!isMountedRef.current) {
-        return;
+      let confirmOutcome;
+      try {
+        confirmOutcome = await resolveYesNoWithRetry({
+          placeName: topMatch.name,
+          speak: speakQuestionWithHazardResume,
+          listen: async () => {
+            setIsListeningVoice(true);
+            let text = '';
+            if (setPendingNavQuestion && listenForPendingNavQuestion) {
+              text = await new Promise<string>((resolve) => {
+                let settled = false;
+                const finish = (val: string) => {
+                  if (settled) return;
+                  settled = true;
+                  resolve(val);
+                };
+                setPendingNavQuestion('confirm', finish, () => finish(''));
+                void listenForPendingNavQuestion('confirm', 8000).then(finish);
+              });
+            } else {
+              const res = await listenOnceWithRetry(8000, true, {
+                suppressWakeRestart: true,
+                cueMode: 'nav',
+              });
+              text = res.text;
+            }
+            setIsListeningVoice(false);
+            return text;
+          },
+          getButtonChoice: () => confirmChoiceRef.current,
+          isMounted: () => isMountedRef.current,
+        });
+      } finally {
+        clearPendingNavQuestion?.('done');
+        resumeWakeAfterNavFlow?.();
       }
 
-      if (confirmChoiceRef.current === 'yes') {
-        console.log('[NAV] CONFIRM result=button');
-        setPendingConfirmPlace(null);
-        await startRouteToDestination(topMatch);
-        return;
-      }
-      if (confirmChoiceRef.current === 'no') {
-        console.log('[NAV] CONFIRM result=no');
-        setPendingConfirmPlace(null);
-        setStatus('idle');
-        announce('Destination cancelled. Tap Start to choose another place.', 'normal');
-        return;
-      }
+      if (confirmOutcome.outcome === 'unmounted') return;
 
-      setIsListeningVoice(true);
-      const confirmSpoken = await listenOnceWithRetry(7000);
-      setIsListeningVoice(false);
-      setPendingConfirmPlace(null);
-
-      if (!isMountedRef.current) {
-        return;
-      }
-
-      if (confirmChoiceRef.current === 'yes') {
-        console.log('[NAV] CONFIRM result=button');
-        await startRouteToDestination(topMatch);
-        return;
-      }
-      if (confirmChoiceRef.current === 'no') {
-        console.log('[NAV] CONFIRM result=no');
-        setStatus('idle');
-        announce('Destination cancelled. Tap Start to choose another place.', 'normal');
-        return;
-      }
-
-      if (!confirmSpoken || !confirmSpoken.trim()) {
-        console.log('[NAV] CONFIRM result=empty');
-        setStatus('idle');
-        announce(
-          'I could not hear you. Tap the big mic or the Yes / No buttons.',
-          'normal',
+      if (
+        confirmOutcome.outcome === 'yes' ||
+        (confirmOutcome.outcome === 'button' && confirmOutcome.choice === 'yes')
+      ) {
+        console.log(
+          `[NAV] CONFIRM result=${confirmOutcome.outcome === 'button' ? 'button' : 'yes'}`,
         );
-        return;
-      }
-
-      const confirmIntent = parseVoiceUtterance(confirmSpoken, true);
-      if (confirmIntent.type === 'confirm_yes') {
-        console.log('[NAV] CONFIRM result=yes');
+        setPendingConfirmPlace(null);
         await startRouteToDestination(topMatch);
       } else if (
-        confirmIntent.type === 'confirm_no' ||
-        confirmIntent.type === 'cancel_navigation' ||
-        confirmIntent.type === 'stop_navigation'
+        confirmOutcome.outcome === 'no' ||
+        (confirmOutcome.outcome === 'button' && confirmOutcome.choice === 'no')
       ) {
-        console.log('[NAV] CONFIRM result=no');
-        setStatus('idle');
-        announce('Destination cancelled. Tap Start to choose another place.', 'normal');
-      } else {
-        console.log('[NAV] CONFIRM result=empty');
-        setStatus('idle');
-        announce(
-          'I could not hear you. Tap the big mic or the Yes / No buttons.',
-          'normal',
+        console.log(
+          `[NAV] CONFIRM result=${confirmOutcome.outcome === 'button' ? 'button' : 'no'}`,
         );
+        setPendingConfirmPlace(null);
+        setStatus('idle');
+        announce('Destination cancelled. Say navigate to choose another place.', 'normal');
+      } else {
+        console.log(`[NAV] CONFIRM result=${confirmOutcome.outcome}`);
+        setStatus('idle');
+        // Keep pendingConfirmPlace visible so Yes/No buttons remain active
       }
     } catch (err) {
       setIsListeningVoice(false);
@@ -697,11 +829,19 @@ export function NavigationScreen({
     announce,
     listenCandidatesWithRetry,
     listenOnceWithRetry,
+    setPendingNavQuestion,
+    clearPendingNavQuestion,
+    listenForPendingNavQuestion,
+    resumeWakeAfterNavFlow,
     startRouteToDestination,
     stopAndExit,
   ]);
 
   const handleInRouteVoiceCommand = useCallback(async () => {
+    if (hasPendingNavQuestion?.() && onMicButtonPress) {
+      await onMicButtonPress();
+      return;
+    }
     if (voiceFlowLockRef.current) {
       return;
     }
@@ -717,7 +857,7 @@ export function NavigationScreen({
     voiceFlowLockRef.current = true;
     try {
       setIsListeningVoice(true);
-      const spoken = await listenOnceWithRetry(7000);
+      const { text: spoken } = await listenOnceWithRetry(7000);
       setIsListeningVoice(false);
 
       if (/\b(read text|read|padho|odu)\b/i.test(spoken)) {
@@ -796,6 +936,8 @@ export function NavigationScreen({
     route,
     destination,
     announce,
+    hasPendingNavQuestion,
+    onMicButtonPress,
     listenOnceWithRetry,
     onReadTextDuringNav,
     runVoiceDestinationFlow,
@@ -881,20 +1023,27 @@ export function NavigationScreen({
               : '↑';
 
   const insets = useSafeAreaInsets();
-  const winW = Dimensions.get('window').width;
-  const camW = Math.round(winW * 0.38);
-  const camH = Math.round(camW * 1.25); // 4:5 ratio
+  const camW = 110;
+  const camH = 150;
 
   const cameraZoneActive = Boolean(
     obstacleMode &&
-      permissions.camera &&
-      renderCameraSlot &&
-      status === 'navigating' &&
-      !isSearchOpen,
+    permissions.camera &&
+    renderCameraSlot &&
+    status === 'navigating' &&
+    !isSearchOpen,
   );
 
+  const sheetBorderStyle = t.useBorderElevation
+    ? { borderTopWidth: 2, borderLeftWidth: 2, borderRightWidth: 2, borderColor: t.borderElevation }
+    : {};
+
+  const navMetaText = route
+    ? `${formatDistance(route.totalDistanceMeters)} • ${Math.max(1, Math.round(route.estimatedDurationSeconds / 60))} min walk`
+    : topStatusLine;
+
   return (
-    <SafeAreaView style={styles.root}>
+    <SafeAreaView style={[styles.root, { backgroundColor: t.background }]}>
       {/* Full-screen MapLibre Map */}
       <View style={styles.mapFullScreen}>
         <AccessibleMap
@@ -905,15 +1054,70 @@ export function NavigationScreen({
         />
       </View>
 
+      {/* Top Header Bar: Back + "Live Navigation Session" + SOS */}
+      <View
+        style={[
+          styles.navHeader,
+          {
+            paddingTop: insets.top + 8,
+            backgroundColor: t.surface,
+            borderBottomColor: t.useBorderElevation ? t.borderElevation : t.outlineVariant,
+            borderBottomWidth: t.useBorderElevation ? 2 : 1,
+          },
+        ]}>
+        <TouchableOpacity
+          style={styles.navBackBtn}
+          onPress={() => stopAndExit('user_stopped', 'Navigation stopped.')}
+          accessibilityRole="button"
+          accessibilityLabel="Back to Home">
+          <Text style={[styles.navBackGlyph, { color: t.onSurface }]} accessibilityElementsHidden>
+            {'←'}
+          </Text>
+        </TouchableOpacity>
+        <Text
+          style={[styles.navHeaderTitle, { color: t.onSurface }]}
+          numberOfLines={2}
+          accessibilityRole="header">
+          Live Navigation Session
+        </Text>
+        <TouchableOpacity
+          style={[
+            styles.navSosPill,
+            t.useBorderElevation && { backgroundColor: '#D32F2F', borderWidth: 2, borderColor: '#FFFFFF' },
+          ]}
+          onPress={() => {
+            if (vibrationEnabled) Vibration.vibrate(40);
+            void _sosService.triggerSos(currentLocation);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Emergency SOS">
+          <Text
+            style={[
+              styles.navSosText,
+              t.useBorderElevation && { color: '#FFFFFF' },
+            ]}>
+            * SOS
+          </Text>
+        </TouchableOpacity>
+      </View>
+
       {/* Top-left status + banners inside safe area (leaves top-right clear for camera) */}
       <View
         style={[
           styles.topLeftOverlay,
-          { top: insets.top + 8, right: camW + 16 },
+          { top: insets.top + 78, right: camW + 28 },
         ]}
         pointerEvents="box-none">
-        <View style={styles.topStatusPill}>
-          <Text style={styles.topStatusText} numberOfLines={2}>
+        <View
+          style={[
+            styles.topStatusPill,
+            {
+              backgroundColor: t.surface,
+              borderColor: t.useBorderElevation ? t.borderElevation : t.outlineVariant,
+              borderWidth: t.useBorderElevation ? 2 : 1,
+            },
+          ]}>
+          <Text style={[styles.topStatusText, { color: t.onSurface }]} numberOfLines={2}>
             {topStatusLine}
           </Text>
         </View>
@@ -932,25 +1136,22 @@ export function NavigationScreen({
             <Text style={styles.permissionBannerText}>
               Missing permissions (GPS: {permissions.location ? 'OK' : 'No'} | Cam:{' '}
               {permissions.camera ? 'OK' : 'No'} | Mic:{' '}
-              {permissions.microphone ? 'OK' : 'No'}) — Tap to grant
+              {permissions.microphone ? 'OK' : 'No'}) — Press to grant
             </Text>
           </TouchableOpacity>
         )}
       </View>
 
-      {/* Top-right floating camera tag (38% width, 4:5 ratio, below status bar) */}
+      {/* Top-right floating camera tag (110 x 150, green border, only when Navigation camera is on) */}
       {cameraZoneActive && renderCameraSlot ? (
         <View
           style={[
             styles.floatingCameraSlot,
-            { top: insets.top + 8, width: camW, height: camH },
+            { top: insets.top + 78, width: camW, height: camH },
           ]}
           accessible
           accessibilityLabel="Live obstacle camera">
           <View style={styles.cameraFill}>{renderCameraSlot()}</View>
-          <View style={styles.cameraOnTag}>
-            <Text style={styles.cameraOnTagText}>Camera on</Text>
-          </View>
           {lastObstacleWarning ? (
             <View style={styles.obstacleBottomStrip}>
               <Text style={styles.obstacleStripText} numberOfLines={1}>
@@ -961,161 +1162,238 @@ export function NavigationScreen({
         </View>
       ) : null}
 
-      {/* Search overlay (shown only when user asks to type or multiple places match) */}
-      {isSearchOpen && (
-        <View style={styles.searchPanel}>
+      {/* Manual search panel fallback when search is open without results yet */}
+      {isSearchOpen && searchResults.length === 0 ? (
+        <View
+          style={[
+            styles.searchPanel,
+            {
+              backgroundColor: t.surface,
+              borderColor: t.useBorderElevation ? t.borderElevation : t.outlineVariant,
+            },
+          ]}>
           <View style={styles.searchRow}>
             <TextInput
-              style={styles.searchInput}
+              style={[
+                styles.searchInput,
+                {
+                  backgroundColor: t.surfaceHigh,
+                  color: t.onSurface,
+                  borderColor: t.outline,
+                },
+              ]}
               value={searchQuery}
               onChangeText={setSearchQuery}
               placeholder="Type destination (e.g. Bus Stand)"
-              placeholderTextColor="#9CA3AF"
+              placeholderTextColor={t.onSurfaceVariant}
               onSubmitEditing={handleSearchSubmit}
               accessibilityLabel="Destination search input"
             />
             <TouchableOpacity
-              style={styles.searchGoButton}
+              style={[styles.searchGoButton, { backgroundColor: t.primary }]}
               onPress={handleSearchSubmit}
               accessibilityRole="button"
               accessibilityLabel="Search destinations">
-              <Text style={styles.searchGoText}>Go</Text>
+              <Text style={[styles.searchGoText, { color: t.onPrimary }]}>Go</Text>
             </TouchableOpacity>
           </View>
-          {searchError && <Text style={styles.searchErrorText}>{searchError}</Text>}
+          {searchError ? (
+            <Text style={[styles.searchErrorText, { color: t.error }]}>{searchError}</Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Bottom sheet: Confirm Destination / Choose a Place / Active Turn-by-Turn */}
+      {pendingConfirmPlace ? (
+        <View
+          style={[
+            styles.sheetContainer,
+            { backgroundColor: t.surface, paddingBottom: insets.bottom + 16 },
+            sheetBorderStyle,
+          ]}>
+          <View style={[styles.sheetHandle, { backgroundColor: t.outlineVariant }]} />
+          <Text
+            style={[styles.sheetTitleCenter, { color: t.onSurface }]}
+            accessibilityRole="header">
+            Go to {pendingConfirmPlace.name}?
+          </Text>
+          <View style={styles.confirmRow}>
+            <TouchableOpacity
+              style={[styles.confirmButton, { backgroundColor: t.primary }]}
+              onPress={() => handleConfirmButton('yes')}
+              accessibilityRole="button"
+              accessibilityLabel={`Yes, start navigation to ${pendingConfirmPlace.name}`}>
+              <Text style={[styles.confirmButtonText, { color: t.onPrimary }]}>Yes</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                styles.confirmButton,
+                {
+                  backgroundColor: t.surfaceHigh,
+                  borderWidth: t.useBorderElevation ? 2 : 0,
+                  borderColor: t.outline,
+                },
+              ]}
+              onPress={() => handleConfirmButton('no')}
+              accessibilityRole="button"
+              accessibilityLabel="No, cancel destination">
+              <Text style={[styles.confirmButtonText, { color: t.onSurface }]}>No</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={[styles.sheetHint, { color: t.onSurfaceVariant }]}>
+            Or say yes or no
+          </Text>
+        </View>
+      ) : isSearchOpen && searchResults.length > 0 ? (
+        <View
+          style={[
+            styles.sheetContainer,
+            { backgroundColor: t.surface, paddingBottom: insets.bottom + 16 },
+            sheetBorderStyle,
+          ]}>
+          <View style={[styles.sheetHandle, { backgroundColor: t.outlineVariant }]} />
+          <Text style={[styles.sheetTitle, { color: t.onSurface }]} accessibilityRole="header">
+            Which one?
+          </Text>
           <FlatList
-            data={searchResults.slice(0, 3)}
+            data={searchResults.slice(choicePageOffset, choicePageOffset + 3)}
             keyExtractor={item => item.id}
-            style={styles.resultsList}
-            renderItem={({ item }) => (
+            scrollEnabled={false}
+            renderItem={({ item, index }) => (
               <TouchableOpacity
-                style={styles.resultItem}
-                onPress={() => startRouteToDestination(item)}
+                style={[
+                  styles.choiceRow,
+                  {
+                    backgroundColor: t.surfaceHigh,
+                    borderWidth: t.useBorderElevation ? 2 : 0,
+                    borderColor: t.outline,
+                  },
+                ]}
+                onPress={() => handleSelectDestinationButton(item)}
                 accessibilityRole="button"
-                accessibilityLabel={`Navigate to ${item.name}`}>
-                <Text style={styles.resultName}>{item.name}</Text>
-                <Text style={styles.resultMeta}>
-                  {item.category ?? 'place'}
-                  {item.distanceMeters !== undefined
-                    ? ` • ${formatDistance(item.distanceMeters)}`
-                    : ''}
+                accessibilityLabel={`${index + 1}, ${item.name}${item.distanceMeters !== undefined
+                  ? `, ${formatDistance(item.distanceMeters)} away`
+                  : ''
+                  }`}>
+                <View style={[styles.choiceBadge, { backgroundColor: t.primary }]}>
+                  <Text style={[styles.choiceBadgeText, { color: t.onPrimary }]}>
+                    {index + 1}
+                  </Text>
+                </View>
+                <Text style={[styles.choiceName, { color: t.onSurface }]} numberOfLines={1}>
+                  {item.name}
                 </Text>
+                {item.distanceMeters !== undefined ? (
+                  <Text style={[styles.choiceDist, { color: t.onSurfaceVariant }]}>
+                    {formatDistance(item.distanceMeters)} away
+                  </Text>
+                ) : null}
               </TouchableOpacity>
             )}
           />
-        </View>
-      )}
-
-      {/* Fixed-height bottom sheet drawn OVER the map (never resizes map) */}
-      <View style={[styles.bottomSheet, { paddingBottom: insets.bottom }]}>
-        <View
-          style={styles.instructionCard}
-          accessible
-          accessibilityRole="header"
-          accessibilityLabel={`Next instruction: ${instructionText}`}>
-          <Text style={styles.arrowIcon}>{maneuverArrow}</Text>
-          <Text style={styles.instructionText} numberOfLines={3}>
-            {instructionText}
+          <Text style={[styles.sheetHint, { color: t.onSurfaceVariant }]}>
+            Or say a number or a name
           </Text>
         </View>
-
+      ) : (
         <View
-          style={styles.confirmSlot}
-          pointerEvents={pendingConfirmPlace ? 'auto' : 'none'}>
-          {pendingConfirmPlace ? (
-            <View style={styles.confirmRow}>
-              <TouchableOpacity
-                style={[styles.confirmButton, styles.confirmYesButton]}
-                onPress={() => handleConfirmButton('yes')}
-                accessibilityRole="button"
-                accessibilityLabel={`Yes, start navigation to ${pendingConfirmPlace.name}`}>
-                <Text style={styles.confirmButtonText}>Yes</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.confirmButton, styles.confirmNoButton]}
-                onPress={() => handleConfirmButton('no')}
-                accessibilityRole="button"
-                accessibilityLabel="No, cancel destination">
-                <Text style={styles.confirmButtonText}>No</Text>
-              </TouchableOpacity>
+          style={[
+            styles.sheetContainer,
+            { backgroundColor: t.surface, paddingBottom: insets.bottom + 14 },
+            sheetBorderStyle,
+          ]}>
+          <View style={[styles.sheetHandle, { backgroundColor: t.outlineVariant }]} />
+          <View
+            style={styles.instructionRow}
+            accessible
+            accessibilityRole="header"
+            accessibilityLabel={`Next instruction: ${instructionText}`}>
+            <View style={[styles.arrowBox, { backgroundColor: t.surfaceHigh }]}>
+              <Text style={[styles.arrowIcon, { color: t.primary }]}>{maneuverArrow}</Text>
             </View>
-          ) : null}
-        </View>
-
-        <View style={styles.controlsBar}>
-          <TouchableOpacity
-            style={[styles.actionButton, styles.voiceButton]}
-            onPress={handleInRouteVoiceCommand}
-            accessibilityRole="button"
-            accessibilityLabel="Speak voice command">
-            <Text
-              style={[styles.actionText, styles.voiceButtonText]}
-              numberOfLines={1}
-              adjustsFontSizeToFit>
-              {isListeningVoice ? 'Listening' : 'Mic'}
-            </Text>
-          </TouchableOpacity>
+            <View style={styles.instructionCol}>
+              <Text style={[styles.instructionText, { color: t.onSurface }]} numberOfLines={2}>
+                {instructionText}
+              </Text>
+              <Text style={[styles.navMetaText, { color: t.onSurfaceVariant }]} numberOfLines={1}>
+                {navMetaText}
+              </Text>
+            </View>
+          </View>
 
           {status === 'idle' ? (
             <TouchableOpacity
-              style={[styles.actionButton, styles.startButton]}
+              style={[styles.startPill, { backgroundColor: t.primary }]}
               onPress={handleStartPress}
               accessibilityRole="button"
               accessibilityLabel="Start or choose destination">
-              <Text
-                style={styles.actionText}
-                numberOfLines={1}
-                adjustsFontSizeToFit>
-                Start
+              <Text style={[styles.startPillText, { color: t.onPrimary }]}>
+                Choose destination
               </Text>
             </TouchableOpacity>
           ) : null}
 
-          <TouchableOpacity
-            style={[styles.actionButton, styles.repeatButton]}
-            onPress={handleRepeatPress}
-            accessibilityRole="button"
-            accessibilityLabel="Repeat current instruction">
-            <Text
-              style={styles.actionText}
-              numberOfLines={1}
-              adjustsFontSizeToFit>
-              Repeat
-            </Text>
-          </TouchableOpacity>
+          <View style={styles.controlsBar}>
+            <TouchableOpacity
+              style={[
+                styles.actionButton,
+                {
+                  backgroundColor: t.surfaceHigh,
+                  borderWidth: t.useBorderElevation ? 2 : 0,
+                  borderColor: t.outline,
+                },
+              ]}
+              onPress={handleRepeatPress}
+              accessibilityRole="button"
+              accessibilityLabel="Repeat current instruction">
+              <Text style={[styles.actionGlyph, { color: t.onSurface }]} accessibilityElementsHidden>
+                {'↻'}
+              </Text>
+              <Text style={[styles.actionText, { color: t.onSurface }]} numberOfLines={1}>
+                Repeat
+              </Text>
+            </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[styles.actionButton, styles.stopButton]}
-            onPress={() =>
-              status === 'arrived'
-                ? stopAndExit(
+            <MicOrb
+              theme={t}
+              voiceState={isListeningVoice ? 'LISTENING' : 'IDLE'}
+              reduceMotion={reduceMotion}
+              cameraActive={cameraZoneActive}
+              vibrationEnabled={vibrationEnabled}
+              onPress={handleInRouteVoiceCommand}
+              size={84}
+            />
+
+            <TouchableOpacity
+              style={[
+                styles.actionButton,
+                styles.stopButton,
+                t.useBorderElevation && { borderWidth: 2, borderColor: '#FFFFFF' },
+              ]}
+              onPress={() =>
+                status === 'arrived'
+                  ? stopAndExit(
                     'arrived',
                     `Arrived at ${destination?.name ?? 'destination'}.`,
                   )
-                : stopAndExit('user_stopped', 'Navigation stopped.')
-            }
-            accessibilityRole="button"
-            accessibilityLabel={
-              status === 'arrived'
-                ? 'Finish navigation and return'
-                : 'Stop navigation and return'
-            }>
-            <Text
-              style={styles.actionText}
-              numberOfLines={1}
-              adjustsFontSizeToFit>
-              {status === 'arrived' ? 'Done' : 'Stop'}
-            </Text>
-          </TouchableOpacity>
-
-          <SharedSosSlot
-            sosService={sosService}
-            currentLocation={currentLocation}
-            renderGlobalSosButton={renderGlobalSosButton}
-            onSosResult={msg => announce(msg, 'critical')}
-          />
+                  : stopAndExit('user_stopped', 'Navigation stopped.')
+              }
+              accessibilityRole="button"
+              accessibilityLabel={
+                status === 'arrived'
+                  ? 'Finish navigation and return'
+                  : 'Stop navigation and return'
+              }>
+              <Text style={[styles.actionGlyph, { color: '#FFFFFF' }]} accessibilityElementsHidden>
+                {'■'}
+              </Text>
+              <Text style={[styles.actionText, { color: '#FFFFFF' }]} numberOfLines={1}>
+                {status === 'arrived' ? 'Done' : 'Stop'}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
-      </View>
+      )}
     </SafeAreaView>
   );
 }
@@ -1133,92 +1411,117 @@ const styles = StyleSheet.create({
     bottom: 0,
     backgroundColor: '#111827',
   },
+  navHeader: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  navBackBtn: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navBackGlyph: {
+    fontSize: 26,
+    fontWeight: '700',
+  },
+  navHeaderTitle: {
+    flex: 1,
+    fontSize: 20,
+    fontWeight: '700',
+    lineHeight: 24,
+  },
+  navSosPill: {
+    minHeight: 48,
+    paddingHorizontal: 14,
+    borderRadius: 24,
+    backgroundColor: '#FEE2E2',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navSosText: {
+    color: '#B91C1C',
+    fontSize: 16,
+    fontWeight: '700',
+  },
   topLeftOverlay: {
     position: 'absolute',
     top: 8,
-    left: 8,
+    left: 14,
     right: 140,
     gap: 6,
   },
   topStatusPill: {
-    backgroundColor: 'rgba(0, 0, 0, 0.88)',
-    borderRadius: 10,
-    borderWidth: 2,
-    borderColor: '#FFD400',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    borderRadius: 20,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    shadowColor: '#0B1220',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.12,
+    shadowRadius: 8,
+    elevation: 4,
   },
   topStatusText: {
-    color: '#FFD400',
-    fontSize: 20,
-    fontWeight: '800',
+    fontSize: 17,
+    fontWeight: '700',
   },
   permissionBanner: {
     backgroundColor: '#991B1B',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   permissionBannerText: {
     color: '#FFFFFF',
-    fontSize: 13,
+    fontSize: 16,
     fontWeight: '700',
   },
   floatingCameraSlot: {
     position: 'absolute',
     top: 8,
-    right: 8,
-    width: 120,
-    height: 160,
-    borderRadius: 12,
-    borderWidth: 2,
-    borderColor: '#16A34A',
+    right: 16,
+    width: 110,
+    height: 150,
+    borderRadius: 20,
+    borderWidth: 2.5,
+    borderColor: '#1F8A3D',
     backgroundColor: '#000000',
     overflow: 'hidden',
   },
   cameraFill: {
     flex: 1,
   },
-  cameraOnTag: {
-    position: 'absolute',
-    top: 4,
-    left: 4,
-    backgroundColor: 'rgba(22, 163, 74, 0.9)',
-    borderRadius: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  cameraOnTagText: {
-    color: '#FFFFFF',
-    fontSize: 10,
-    fontWeight: '800',
-  },
   obstacleBottomStrip: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: '#DC2626',
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
     paddingHorizontal: 6,
     paddingVertical: 4,
   },
   obstacleStripText: {
     color: '#FFFFFF',
-    fontSize: 12,
-    fontWeight: '800',
+    fontSize: 16,
+    fontWeight: '700',
     textAlign: 'center',
   },
   searchPanel: {
     position: 'absolute',
-    top: 76,
-    left: 12,
-    right: 12,
-    maxHeight: 320,
-    backgroundColor: '#111827',
-    borderRadius: 12,
-    borderWidth: 2,
-    borderColor: '#FFD400',
-    padding: 10,
+    top: 86,
+    left: 16,
+    right: 16,
+    borderRadius: 24,
+    borderWidth: 1,
+    padding: 14,
   },
   searchRow: {
     flexDirection: 'row',
@@ -1226,150 +1529,176 @@ const styles = StyleSheet.create({
   },
   searchInput: {
     flex: 1,
-    backgroundColor: '#000000',
-    color: '#FFFFFF',
-    borderRadius: 10,
+    minHeight: 56,
+    borderRadius: 16,
     borderWidth: 1,
-    borderColor: '#FFD400',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 16,
+    paddingHorizontal: 14,
+    fontSize: 18,
   },
   searchGoButton: {
-    backgroundColor: '#2563EB',
-    borderRadius: 10,
-    paddingHorizontal: 18,
+    borderRadius: 16,
+    paddingHorizontal: 20,
     justifyContent: 'center',
+    minHeight: 56,
   },
   searchGoText: {
-    color: '#FFFFFF',
-    fontSize: 16,
-    fontWeight: '800',
+    fontSize: 17,
+    fontWeight: '700',
   },
   searchErrorText: {
-    color: '#FCA5A5',
-    fontSize: 13,
+    fontSize: 16,
     fontWeight: '600',
-    marginTop: 6,
+    marginTop: 8,
   },
-  resultsList: {
-    marginTop: 6,
-  },
-  resultItem: {
-    minHeight: 72,
-    justifyContent: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 10,
-    marginBottom: 6,
-    backgroundColor: '#1F2937',
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#FFD400',
-  },
-  resultName: {
-    color: '#FFFFFF',
-    fontSize: 18,
-    fontWeight: '800',
-  },
-  resultMeta: {
-    color: '#D1D5DB',
-    fontSize: 14,
-    marginTop: 2,
-  },
-  bottomSheet: {
+  sheetContainer: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    height: 266,
-    backgroundColor: 'rgba(0, 0, 0, 0.92)',
-    borderTopWidth: 2,
-    borderTopColor: '#FFD400',
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    shadowColor: '#0B1220',
+    shadowOffset: { width: 0, height: -4 },
+    shadowOpacity: 0.14,
+    shadowRadius: 16,
+    elevation: 12,
   },
-  instructionCard: {
-    height: 102,
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    gap: 10,
+  sheetHandle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 14,
   },
-  arrowIcon: {
-    color: '#FFD400',
-    fontSize: 44,
-    fontWeight: '800',
-    width: 56,
+  sheetTitle: {
+    fontSize: 26,
+    fontWeight: '700',
+    marginBottom: 12,
+  },
+  sheetTitleCenter: {
+    fontSize: 26,
+    fontWeight: '700',
     textAlign: 'center',
+    marginBottom: 18,
   },
-  instructionText: {
-    flex: 1,
-    color: '#FFFFFF',
-    fontSize: 24,
-    fontWeight: '800',
-    lineHeight: 30,
-  },
-  confirmSlot: {
-    height: 76,
-    justifyContent: 'center',
+  sheetHint: {
+    fontSize: 17,
+    fontWeight: '500',
+    textAlign: 'center',
+    marginTop: 12,
   },
   confirmRow: {
     flexDirection: 'row',
-    gap: 10,
-    paddingHorizontal: 10,
+    gap: 12,
   },
   confirmButton: {
     flex: 1,
-    minHeight: 72,
-    borderRadius: 12,
+    height: 72,
+    borderRadius: 20,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  confirmYesButton: {
-    backgroundColor: '#16A34A',
-  },
-  confirmNoButton: {
-    backgroundColor: '#DC2626',
-  },
   confirmButtonText: {
-    color: '#FFFFFF',
-    fontSize: 22,
+    fontSize: 20,
+    fontWeight: '700',
+  },
+  choiceRow: {
+    minHeight: 72,
+    borderRadius: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  choiceBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  choiceBadgeText: {
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  choiceName: {
+    flex: 1,
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  choiceDist: {
+    fontSize: 16,
+    fontWeight: '500',
+  },
+  instructionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginBottom: 14,
+  },
+  arrowBox: {
+    width: 64,
+    height: 64,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  arrowIcon: {
+    fontSize: 34,
     fontWeight: '800',
   },
+  instructionCol: {
+    flex: 1,
+  },
+  instructionText: {
+    fontSize: 22,
+    fontWeight: '700',
+    lineHeight: 28,
+  },
+  navMetaText: {
+    fontSize: 17,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  startPill: {
+    minHeight: 56,
+    borderRadius: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  startPillText: {
+    fontSize: 18,
+    fontWeight: '700',
+  },
   controlsBar: {
-    height: 82,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 8,
-    gap: 6,
+    gap: 12,
   },
   actionButton: {
     flex: 1,
     minHeight: 72,
-    borderRadius: 12,
+    borderRadius: 20,
     justifyContent: 'center',
     alignItems: 'center',
-    paddingHorizontal: 4,
+    paddingHorizontal: 8,
   },
-  voiceButton: {
-    backgroundColor: palette.gold,
-  },
-  voiceButtonText: {
-    color: palette.background,
-  },
-  startButton: {
-    backgroundColor: palette.success,
-  },
-  repeatButton: {
-    backgroundColor: palette.card,
-    borderWidth: 2,
-    borderColor: palette.gold,
+  actionGlyph: {
+    fontSize: 20,
+    fontWeight: '700',
+    marginBottom: 2,
   },
   stopButton: {
-    backgroundColor: palette.danger,
+    backgroundColor: '#D32F2F',
   },
   actionText: {
-    color: palette.text,
-    fontSize: 15,
-    fontWeight: '800',
+    fontSize: 16,
+    fontWeight: '700',
   },
 });

@@ -12,7 +12,11 @@ export type IntentName =
   | 'where_am_i'
   | 'time_left'
   | 'sos'
-  | 'settings';
+  | 'settings'
+  | 'query_time'
+  | 'query_date'
+  | 'query_weather'
+  | 'ask_ai';
 
 export interface IntentCandidate {
   intent: IntentName;
@@ -39,6 +43,10 @@ export const INTENT_LABELS: Record<IntentName, string> = {
   time_left: 'check time left',
   sos: 'emergency alert',
   settings: 'settings',
+  query_time: 'know the time',
+  query_date: 'know the date',
+  query_weather: 'check the weather',
+  ask_ai: 'ask a question',
 };
 
 interface PhraseEntry {
@@ -117,6 +125,36 @@ const REGEX_RULES: Array<{
     ],
   },
   {
+    intent: 'query_time',
+    patterns: [
+      /\b(what(?:'s|\s+is)\s+the\s+time|what\s+time\s+is\s+it|tell\s+me\s+the\s+time|current\s+time|time\s+now)\b/i,
+      /\b(samay\s+kya\s+hai|time\s+bata(?:o)?|abhi\s+kitne\s+baje\s+hain|kitne\s+baje\s+hain)\b/i,
+      /\b(yenu\s+samaya|samaya\s+heli|samaya\s+enu)\b/i,
+      /(समय\s*क्या\s*है|अभी\s*कितने\s*बजे\s*हैं)/,
+      /(ಸಮಯ\s*ಏನು|ಸಮಯ\s*ಹೇಳಿ)/,
+    ],
+  },
+  {
+    intent: 'query_date',
+    patterns: [
+      /\b(what(?:'s|\s+is)?\s+(?:the\s+)?(?:date|day)\s*(?:today|now)?|what\s+day\s+is\s+it|today(?:'s|\s+is)?\s+date|today(?:'s|\s+is)?\s+day)\b/i,
+      /\b(aaj\s+ki\s+tarikh|aaj\s+kya\s+(?:date|din)\s+hai|aaj\s+konsa\s+din|kaun\s+sa\s+din\s+hai)\b/i,
+      /\b(en(?:a)?\s+date|indu\s+(?:enu|en)\s+date|innu\s+enu\s+date)\b/i,
+      /(आज\s*की\s*तारीख|आज\s*क्या\s*दिन\s*है|कौन\s*सा\s*दिन\s*है)/,
+      /(ಇಂದಿನ\s*ದಿನಾಂಕ|ಇಂದು\s*ಏನು\s*ದಿನ|ಇಂದು\s*ಯಾವ\s*ದಿನ)/,
+    ],
+  },
+  {
+    intent: 'query_weather',
+    patterns: [
+      /\b(weather|will\s+it\s+rain|how\s+hot|how\s+cold|temperature|is\s+it\s+going\s+to\s+rain|chance\s+of\s+rain|forecast)\b/i,
+      /\b(mausam|barish|baarish|kitni\s+garmi|kitni\s+thand|tapman|aaj\s+ka\s+mausam)\b/i,
+      /\b(haavamaan|malegaali|maleya\s+sambhava|haava\s+hege\s+ide|chali\s+hege)\b/i,
+      /(मौसम|बारिश|तापमान|आज\s*का\s*मौसम)/,
+      /(ಹವಾಮಾನ|ಮಳೆ\s*ಬರುತ್ತಾ|ತಾಪಮಾನ|ಮಳೆಯ\s*ಸಂಭವ)/,
+    ],
+  },
+  {
     intent: 'read_text',
     patterns: [
       /\b(read|read text|read this|read it|read again|read slower|read faster|stop reading|what does (it|this|the sign) say|scan text|ocr)\b/i,
@@ -190,7 +228,7 @@ const REGEX_RULES: Array<{
   {
     intent: 'describe_scene',
     patterns: [
-      /\b(describe|describe scene|what do you see|what is around|around me|explain scene|look around|whats around)\b/i,
+      /\b(describe|describe scene|what is this|what is in front of me|what do you see|what is around|around me|explain scene|look around|whats around)\b/i,
       /\b(aas paas|aaspas|samne ka drishya|batao kya dikh raha|kya dikh raha|scene|charo taraf)\b/i,
       /\b(sutta mutta|suttamutta|en kanistide|drishya|vivarisi|en ide sutta)\b/i,
       /(आस पास|चारों तरफ|क्या दिख रहा है|दृश्य|वर्णन करो)/,
@@ -321,6 +359,32 @@ const INTENT_PHRASES: PhraseEntry[] = [
   { intent: 'time_left', phrase: 'कितना समय बचा' },
   { intent: 'time_left', phrase: 'eshtu samaya ulidide' },
   { intent: 'time_left', phrase: 'ಎಷ್ಟು ಸಮಯ ಉಳಿದಿದೆ' },
+
+  // query_time
+  { intent: 'query_time', phrase: 'what time is it' },
+  { intent: 'query_time', phrase: 'what is the time' },
+  { intent: 'query_time', phrase: "what's the time" },
+  { intent: 'query_time', phrase: 'tell me the time' },
+  { intent: 'query_time', phrase: 'samay kya hai' },
+  { intent: 'query_time', phrase: 'yenu samaya' },
+  // query_date
+  { intent: 'query_date', phrase: 'what is the date' },
+  { intent: 'query_date', phrase: "what's the date" },
+  { intent: 'query_date', phrase: 'what day is it' },
+  { intent: 'query_date', phrase: "today's date" },
+  { intent: 'query_date', phrase: 'aaj ki tarikh' },
+  { intent: 'query_date', phrase: 'indu en date' },
+  // query_weather
+  { intent: 'query_weather', phrase: 'what is the weather' },
+  { intent: 'query_weather', phrase: "what's the weather" },
+  { intent: 'query_weather', phrase: 'weather today' },
+  { intent: 'query_weather', phrase: 'will it rain today' },
+  { intent: 'query_weather', phrase: 'how hot is it' },
+  { intent: 'query_weather', phrase: 'aaj ka mausam' },
+  { intent: 'query_weather', phrase: 'haavamaan hege ide' },
+  // ask_ai (fuzzy only - no regex, it is a fallback)
+  { intent: 'ask_ai', phrase: 'ask netra' },
+  { intent: 'ask_ai', phrase: 'question for you' },
 ];
 
 const fuse = new Fuse(INTENT_PHRASES, {
@@ -472,4 +536,26 @@ export function matchIntent(rawTranscript: string): IntentMatchResult {
     params: {},
     candidates: [top1, fallbackSecond],
   };
+}
+
+const QUESTION_WORD_RE =
+  /\b(who|what|whats|what's|where|when|why|how|which|whose|whom|is|are|was|were|does|do|did|can|could|will|would)\b/i;
+
+const COMMAND_OR_NEAR_COMMAND_RE =
+  /\b(detect|object|objects|around me|on the table|on the desk|find|navigate|navigation|directions?|read|scan|currency|notes?|money|rupees?|check|sos|emergency|stop|cancel|repeat|help|settings?|vibration|wake|hey netra|where am i|time left|what time|what date|weather|rain)\b/i;
+
+/**
+ * Guarded fallback check for general AI questions.
+ * Requires >= 4 words, a question word, and NO command or near-command match.
+ */
+export function shouldRouteToAskAi(rawTranscript: string, matched: IntentMatchResult): boolean {
+  if (matched.intent !== null && matched.intent !== 'ask_ai') {
+    return false;
+  }
+  const norm = rawTranscript.toLowerCase().trim();
+  const words = norm.split(/\s+/).filter(Boolean);
+  if (words.length < 4) return false;
+  if (!QUESTION_WORD_RE.test(norm)) return false;
+  if (COMMAND_OR_NEAR_COMMAND_RE.test(norm)) return false;
+  return true;
 }

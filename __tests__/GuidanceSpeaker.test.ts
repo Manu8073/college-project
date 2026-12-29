@@ -145,7 +145,7 @@ describe('GuidanceSpeaker', () => {
     }
   });
 
-  test('J3: wide large surface blocking all 3 lanes says Stop. No clear way.', () => {
+  test('I6/J3: wide large surface blocking all 3 lanes maps to approved Obstacles on both sides. Slow down.', () => {
     const speaker = new GuidanceSpeaker();
     const wideTable: ObstacleDetection = {
       classId: 11,
@@ -159,9 +159,8 @@ describe('GuidanceSpeaker', () => {
       box: { x1: 10, y1: 15, x2: 290, y2: 225 },
     };
     const res = evalConfirmed(speaker, [wideTable], 1000);
-    expect(res.isStop).toBe(true);
     expect(res.primaryDirection).toBe('ahead');
-    expect(res.sentence).toBe('Table ahead, close. Stop. No clear way.');
+    expect(res.sentence).toBe('Obstacles on both sides. Slow down.');
   });
 
   test('uncommitted (stale-dropped) sentence does not consume throttle or duplicate state', () => {
@@ -182,7 +181,7 @@ describe('GuidanceSpeaker', () => {
     expect(afterCommit.sentence).toBeNull();
   });
 
-  test('J4: large non-hazard box (>35% frame) blocks clear-ahead and speaks Large object ahead, close.', () => {
+  test('I5/I6: large non-hazard box (>35% frame or lane) blocks clear-ahead and says nothing', () => {
     const speaker = new GuidanceSpeaker();
     const fullFrameLaptop: ObstacleDetection = {
       classId: 74,
@@ -199,7 +198,19 @@ describe('GuidanceSpeaker', () => {
     const r2 = speaker.evaluate([fullFrameLaptop], W, H, 5, 1200);
     const r3 = speaker.evaluate([fullFrameLaptop], W, H, 5, 1400);
     expect(r1.sentence).toBeNull();
-    expect(r2.sentence).toBe('Large object ahead, close.');
-    expect(r3.sentence).not.toBe('Path looks clear ahead.');
+    expect(r2.sentence).toBeNull();
+    expect(r3.sentence).toBeNull();
+
+    // Also >35% of a single lane (centre lane x=[106..213]) blocks clear-ahead
+    speaker.reset();
+    const oneLaneLaptop: ObstacleDetection = {
+      ...fullFrameLaptop,
+      heightRatio: 0.5,
+      box: { x1: 110, y1: 60, x2: 210, y2: 200 },
+    };
+    for (let i = 0; i < 4; i++) {
+      const r = speaker.evaluate([oneLaneLaptop], W, H, 5, 2000 + i * 250);
+      expect(r.sentence).toBeNull();
+    }
   });
 });

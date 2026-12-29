@@ -841,10 +841,10 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
     await cam.emitFrame(p100);
     now += 300;
     await cam.emitFrame(p100);
-    // J3: All 3 lanes blocked, distance='close' -> "Table ahead, close. Stop. No clear way." at CRITICAL
+    // I6: All 3 lanes blocked, distance='close' -> approved "Obstacles on both sides. Slow down." at HIGH
     expect(speakCue).toHaveBeenCalledWith(
-      'Table ahead, close. Stop. No clear way.',
-      'CRITICAL',
+      'Obstacles on both sides. Slow down.',
+      'HIGH',
       expect.any(Object)
     );
     speakCue.mockClear();
@@ -862,8 +862,8 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
       await cam.emitFrame(p100);
     }
     expect(speakCue).toHaveBeenCalledWith(
-      'Table ahead, close. Stop. No clear way.',
-      'CRITICAL',
+      'Obstacles on both sides. Slow down.',
+      'HIGH',
       expect.any(Object)
     );
   });
@@ -1176,8 +1176,8 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
           heightRatio: 0.52,
         }),
       ];
-      // Wait past 2.5s normal cooldown (keeping fps >= 2) before normal "both sides" sentence
-      for (let i = 0; i < 11; i++) {
+      // Wait past 3.0s normal cooldown (keeping fps >= 2) before normal "both sides" sentence
+      for (let i = 0; i < 13; i++) {
         now += 250;
         await cam.emitFrame();
       }
@@ -1778,10 +1778,11 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
         now += 250;
         await cam.emitFrame();
       }
-      expect(spoken).toContain('Table ahead, close. Stop. No clear way.');
+      expect(spoken).toContain('Obstacles on both sides. Slow down.');
       expect(spoken.some((s) => s.includes('looks clearer'))).toBe(false);
+      expect(spoken.some((s) => s.includes('No clear way'))).toBe(false);
 
-      // Switch to full-frame laptop over 3+ seconds
+      // Switch to full-frame laptop over 3+ seconds -> blocks clear-ahead, says nothing
       spoken.length = 0;
       mode = 'laptop';
       for (let i = 0; i < 14; i++) {
@@ -1789,7 +1790,7 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
         await cam.emitFrame();
       }
       expect(spoken).not.toContain('Path looks clear ahead.');
-      expect(spoken).toContain('Large object ahead, close.');
+      expect(spoken.some((s) => s.includes('Large object'))).toBe(false);
     });
 
     test('J5: SpeechArbiter guidance queue replaces old queued guidance (max 1), drops >1.5s, stop+speak only for CRITICAL', () => {
@@ -1858,6 +1859,105 @@ describe('ObstacleModule — alerts, rate limit, suppression, stop, auto-stop, e
       jest.advanceTimersByTime(360000); // 6 minutes
       expect(cam.stopFrameStream).not.toHaveBeenCalled();
       expect(speakCue).not.toHaveBeenCalled();
+    });
+
+    test('C12 I3/I4/I7: Bed ahead vibrates as ahead/close (not right), SpeechArbiter does not cancel same-severity CRITICAL and drops >1s', () => {
+      const { selectGuidanceVibration } = require('../src/modules/obstacle/obstacleVibration');
+      const vib = selectGuidanceVibration({
+        isStop: false,
+        primaryDirection: 'ahead',
+        primaryDistance: 'close',
+      });
+      expect(vib).toEqual({ pattern: [0, 45, 50, 45], reason: 'close' });
+
+      const { SpeechArbiter } = require('../src/core/SpeechArbiter');
+      const spoken: string[] = [];
+      const interrupted = jest.fn();
+      const arbiter = new SpeechArbiter({
+        onSpeak: (m: { text: string }) => spoken.push(m.text),
+        onInterrupt: interrupted,
+      });
+
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'Person ahead, very close. Stop. Left looks clearer.', priority: 'CRITICAL', lang: 'en-IN', timestamp: 1000, expiresAt: 2000 },
+        1000
+      );
+      // Same-severity CRITICAL arrives mid-speech -> must NOT cancel current speech
+      arbiter.enqueue(
+        { id: '__guidance__', text: 'Chair ahead, very close. Stop. Right looks clearer.', priority: 'CRITICAL', lang: 'en-IN', timestamp: 1200, expiresAt: 2200 },
+        1200
+      );
+      expect(interrupted).not.toHaveBeenCalled();
+      expect(spoken).toEqual(['Person ahead, very close. Stop. Left looks clearer.']);
+
+      // When its turn comes >1s later (t=2300 > expiresAt=2200), queued guidance is dropped
+      const next = arbiter.onSpeechEnd(2300);
+      expect(next).toBeNull();
+    });
+
+    test('C12 I7: parity for bucket far and laptop filling frame in Detect and Navigation', async () => {
+      const runMode = async (transcript: 'detect objects' | 'nav_walk') => {
+        let now = 1000;
+        const cam = makeMockCamera();
+        let dets: ObstacleDetection[] = [
+          makeObstacleDet({
+            classId: 2,
+            label: 'bucket',
+            friendlyName: 'bucket',
+            group: 'hazard',
+            box: { x1: 240, y1: 500, x2: 480, y2: 750 },
+            direction: 'ahead',
+            distance: 'far',
+            heightRatio: 0.19,
+          }),
+        ];
+        const detector: ObstacleDetector = {
+          isLoaded: () => true,
+          load: async () => {},
+          detect: async () => dets,
+        };
+        const spoken: string[] = [];
+        const mod = createObstacleModule({
+          camera: cam as unknown as CameraService,
+          detector,
+          now: () => now,
+        });
+        await mod.handle({
+          transcript,
+          lang: 'en-IN',
+          speakCue: (text) => {
+            if (text !== 'Scanning for obstacles.') spoken.push(text);
+          },
+        });
+        for (let i = 0; i < 3; i++) {
+          now += 250;
+          await cam.emitFrame();
+        }
+        // Switch to laptop filling frame (>35%) -> must NOT say clear ahead
+        dets = [
+          makeObstacleDet({
+            classId: 74,
+            label: 'laptop',
+            friendlyName: 'laptop',
+            group: 'everyday',
+            box: { x1: 20, y1: 20, x2: 700, y2: 1200 },
+            direction: 'ahead',
+            distance: 'very close',
+            heightRatio: 0.9,
+          }),
+        ];
+        for (let i = 0; i < 14; i++) {
+          now += 250;
+          await cam.emitFrame();
+        }
+        return spoken;
+      };
+
+      const detectSpoken = await runMode('detect objects');
+      const navSpoken = await runMode('nav_walk');
+      // Only allowed difference: Detect may announce everyday items (e.g. Laptop)
+      expect(detectSpoken.filter((s) => !s.startsWith('Laptop'))).toEqual(navSpoken);
+      expect(detectSpoken).not.toContain('Path looks clear ahead.');
     });
   });
 });

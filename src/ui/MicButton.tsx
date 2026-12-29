@@ -10,7 +10,7 @@ interface MicButtonProps {
 }
 
 const STATE_LABELS: Record<VoiceState, string> = {
-  IDLE: 'Tap to Speak',
+  IDLE: 'Press to speak',
   LISTENING: 'Listening...',
   PROCESSING: 'Thinking...',
   SPEAKING: 'Speaking...',
@@ -19,8 +19,8 @@ const STATE_LABELS: Record<VoiceState, string> = {
 const ACCESSIBILITY_LABELS: Record<VoiceState, string> = {
   IDLE: 'Start listening',
   LISTENING: 'Cancel listening',
-  PROCESSING: 'Processing command, tap to cancel',
-  SPEAKING: 'Speaking reply, tap to stop',
+  PROCESSING: 'Processing command, press to cancel',
+  SPEAKING: 'Speaking reply, press to stop',
 };
 
 /**
@@ -53,7 +53,7 @@ export const MicButton: React.FC<MicButtonProps> = ({
         accessible={true}
         accessibilityRole="button"
         accessibilityLabel={ACCESSIBILITY_LABELS[voiceState]}
-        accessibilityHint="Double tap to activate voice assistant"
+        accessibilityHint="Double press to activate voice assistant"
         accessibilityState={{ busy: isProcessing, selected: isListening }}
         activeOpacity={0.8}
       >

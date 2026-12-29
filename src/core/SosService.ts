@@ -129,6 +129,7 @@ export class SosController {
     this.secondsLeft = null;
     this.notify();
     console.log(`[SOS] CANCELLED reason=${reason}`);
+    console.log(`[REL] FEATURE_OK name=sos reason=${reason}`);
     this.deps.speak('Emergency alert cancelled.', 'HIGH');
     return true;
   }
@@ -147,8 +148,9 @@ export class SosController {
     this.secondsLeft = 5;
     this.notify();
     console.log('[SOS] COUNTDOWN start=5');
+    console.log('[REL] FEATURE_START name=sos');
     this.deps.speak(
-      'Sending emergency alert in 5 seconds. Say stop or tap to cancel.',
+      'Sending emergency alert in 5 seconds. Say stop to cancel.',
       'CRITICAL'
     );
     this.pulseVibrate();
@@ -213,7 +215,7 @@ export class SosController {
 
     console.log('[SOS] FAILED reason=sms_api_unavailable_opening_composer');
     this.deps.speak(
-      `Could not send the alert. Opening messages for ${sosContact.name}. Tap send, or call now.`,
+      `Could not send the alert. Opening messages for ${sosContact.name}. Send the message, or call now.`,
       'CRITICAL'
     );
     const openComposer = this.deps.openSmsComposer ?? defaultOpenSmsComposer;

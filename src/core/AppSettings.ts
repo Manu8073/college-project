@@ -24,6 +24,15 @@ export interface NetraAppSettings {
   firstRunDisclaimerShown: boolean;
   /** Keep wake engine active while Netra is speaking (default ON). Kill switch. */
   listenWhileSpeaking: boolean;
+  /** Play a short vibration + tone cue when navigation voice answer mic opens (default ON). */
+  navStartCueEnabled: boolean;
+  /** Whether the user has consented to online questions (default false). */
+  onlineQuestionsEnabled: boolean;
+  /** Whether the consent prompt has been shown (even if user said no). */
+  onlineQuestionsConsentShown: boolean;
+  theme: 'auto' | 'light' | 'dark' | 'hc';
+  reduceMotion: boolean;
+  navCameraEnabled: boolean;
 }
 
 const DEFAULT_SETTINGS: NetraAppSettings = {
@@ -36,6 +45,12 @@ const DEFAULT_SETTINGS: NetraAppSettings = {
   wakeFirstRunShown: false,
   firstRunDisclaimerShown: false,
   listenWhileSpeaking: true,
+  navStartCueEnabled: true,
+  onlineQuestionsEnabled: false,
+  onlineQuestionsConsentShown: false,
+  theme: 'auto',
+  reduceMotion: false,
+  navCameraEnabled: true,
 };
 
 const MIN_RATE = 0.6;
@@ -89,6 +104,14 @@ export function loadAppSettings(): NetraAppSettings {
         wakeFirstRunShown: parsed.wakeFirstRunShown ?? false,
         firstRunDisclaimerShown: parsed.firstRunDisclaimerShown ?? false,
         listenWhileSpeaking: parsed.listenWhileSpeaking ?? true,
+        navStartCueEnabled: parsed.navStartCueEnabled ?? true,
+        onlineQuestionsEnabled: parsed.onlineQuestionsEnabled ?? false,
+        onlineQuestionsConsentShown: parsed.onlineQuestionsConsentShown ?? false,
+        theme: (['auto','light','dark','hc'] as const).includes(parsed.theme as NetraAppSettings['theme'])
+          ? (parsed.theme as NetraAppSettings['theme'])
+          : 'auto',
+        reduceMotion: parsed.reduceMotion ?? false,
+        navCameraEnabled: parsed.navCameraEnabled ?? true,
       };
     }
   } catch {
@@ -196,6 +219,8 @@ export type SettingsVoiceAction =
   | { type: 'start_vibration' }
   | { type: 'turn_off_wake' }
   | { type: 'turn_on_wake' }
+  | { type: 'online_questions_on' }
+  | { type: 'online_questions_off' }
   | { type: 'read_settings' }
   | { type: 'open_settings' }
   | { type: 'close_settings' };
@@ -218,6 +243,12 @@ export function parseSettingsVoiceCommand(
   if (/\bturn on (?:hey )?netra\b|\bhey netra on\b|\benable wake\b/.test(lower)) {
     return { type: 'turn_on_wake' };
   }
+  if (/\bonline questions? on\b|\benable online questions?\b/.test(lower)) {
+    return { type: 'online_questions_on' };
+  }
+  if (/\bonline questions? off\b|\bdisable online questions?\b/.test(lower)) {
+    return { type: 'online_questions_off' };
+  }
   if (/\bwhat are my settings\b/.test(lower)) return { type: 'read_settings' };
   if (/\bclose settings\b/.test(lower) || (isSettingsOpen && /^back$/.test(lower))) {
     return { type: 'close_settings' };
@@ -232,5 +263,22 @@ export function formatSettingsSummary(s: NetraAppSettings = getAppSettings()): s
   const pctVol = Math.round(s.speechVolume * 100);
   const vib = s.vibrationEnabled ? 'on' : 'off';
   const sos = s.sosContact ? `set to ${s.sosContact.name}` : 'not set';
-  return `Speech rate ${s.speechRateMultiplier.toFixed(1)} times, volume ${pctVol} percent, vibration ${vib}, emergency contact ${sos}.`;
+  const online = s.onlineQuestionsEnabled ? 'on' : 'off';
+  return `Speech rate ${s.speechRateMultiplier.toFixed(1)} times, volume ${pctVol} percent, vibration ${vib}, emergency contact ${sos}, online questions ${online}.`;
+}
+
+export function setTheme(t: NetraAppSettings['theme']): NetraAppSettings {
+  const next = saveAppSettings({ theme: t });
+  console.log(`[SET] theme=${next.theme}`);
+  return next;
+}
+export function setReduceMotion(enabled: boolean): NetraAppSettings {
+  const next = saveAppSettings({ reduceMotion: enabled });
+  console.log(`[SET] reduceMotion=${next.reduceMotion}`);
+  return next;
+}
+export function setNavCameraEnabled(enabled: boolean): NetraAppSettings {
+  const next = saveAppSettings({ navCameraEnabled: enabled });
+  console.log(`[SET] navCameraEnabled=${next.navCameraEnabled}`);
+  return next;
 }

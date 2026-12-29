@@ -32,7 +32,8 @@ ${PROGUARD_MARKER}
 # react-native-vosk
 -keep class org.vosk.** { *; }
 -keep class com.reactnativevosk.** { *; }
--keep class net.java.dev.jna.** { *; }
+-keep class com.sun.jna.** { *; }
+-dontwarn java.awt.**
 
 # ML Kit Text Recognition
 -keep class com.google.mlkit.** { *; }
